@@ -1,0 +1,121 @@
+# MarginCall
+
+A native macOS LaTeX editor: file list, editor, live PDF. Projects are plain folders, built with
+your local MacTeX (`latexmk`), so your paper never leaves the machine. The one network feature is Add
+Citation, which sends only what you type into its box to doi.org, Crossref or arXiv.
+
+## Run
+
+    open MarginCall.app                       # or double-click
+    open -a MarginCall.app path/to/paper      # a folder or a .tex file
+    ./build.sh                             # rebuild after changing the Swift sources
+    ./build.sh --install                   # rebuild and copy to /Applications
+
+Requires Xcode command line tools to build and MacTeX to compile documents.
+
+## Working with Claude Code
+
+- The project folder is watched (FSEvents plus a 2 s poll as a fallback). When any tool edits the
+  open file, the editor merges the change in place, flashes the changed lines, and recompiles if "Compile Automatically" is on.
+  The merge is undoable with Cmd-Z.
+- When another file changes, a banner offers to show it, and the PDF is rebuilt if "Compile Automatically" is on.
+- If the file changes on disk while you have unsaved keystrokes (the editor autosaves after a 1.5 s pause in typing,
+  so this window is small), a banner asks which version to keep. Nothing is overwritten silently.
+- If Claude Code runs its own `latexmk` in the folder, MarginCall waits for it to finish instead of
+  building on top of it, then picks up the new PDF.
+- The "Claude Code" button (Shift-Cmd-K) opens Terminal in the project folder and starts `claude`.
+- Builds happen in place, so `main.log` and `main.pdf` are where Claude Code expects them.
+
+## Reviewing outside edits
+
+Every change another program makes to a source file (`.tex`, `.bib`, `.sty`, `.cls`, …) while the project is
+open is kept for review. The Changes tab in the sidebar lists each one with the old and new lines; accept it,
+reject it (the old text goes back, undoable for the open file), or jump to it in the source or the PDF. In the
+editor, changed lines are tinted with a bar in the gutter, and a red tick marks where lines were removed.
+Your own typing is never listed. Changes made while MarginCall was closed are not tracked, and pending
+changes are forgotten when the window closes.
+
+## Citations
+
+Cite (Shift-Cmd-B) takes a DOI, an arXiv identifier or link, or a title, looks the paper up, shows the BibTeX
+for you to edit, and appends it to the `.bib` file the document loads, with a key like `toch2012privacy`. It
+can insert the `\cite` at the cursor, and tells you when the paper is already in the bibliography. Hover a
+citation key in the source to see its reference.
+
+## Submission checks
+
+Review > Run Submission Checks (Shift-Cmd-U), or the Submission checks tab of the log. Set the page limit and
+whether it counts the references; turn on Double-blind for the anonymity checks. Click a result to go to the
+line or page. It checks: compile errors and a stale PDF, page count, paper size, leftover `\todo` notes,
+undefined and duplicate references, `??` and placeholder text in the PDF, lines past the margin, the
+bibliography (duplicate keys, the same paper twice, cited entries missing fields, cited keys with no entry,
+entries never cited), and whether every font is embedded. With Double-blind on: author names in the PDF, the
+PDF's author metadata, acknowledgements, funding, phrases such as "our previous work", and links to GitHub,
+OSF and the like. The checks read text, so they miss what is only in a figure.
+
+## Reviewer responses
+
+Review > Import Reviews… takes the pasted referee reports and splits them into points, grouped by reviewer.
+Each point is linked to the passage it seems to be about: a section, figure or table it names (resolved
+through the `.aux` file), a phrase it quotes, or otherwise the paragraph sharing its rarer words. The link is
+a guess; right-click a point to link it to the paragraph at the cursor instead. From the Reviews tab you can
+write an answer, mark a point addressed, or hand it to Claude Code. Letter writes `response-letter.md` with
+every point, your answer, and the before and after of the linked passage; once written it is rewritten
+whenever the paper or an answer changes. Points are stored in `.margincall/reviews.json` in the project.
+
+## Keys
+
+| Key | Action |
+| --- | --- |
+| Cmd-Return | Save and recompile |
+| Cmd-S | Save (also recompiles when "Compile Automatically" is on) |
+| Cmd-. | Stop the build |
+| "Show in PDF" button, Opt-Cmd-Right | Scroll the PDF to the cursor's line and highlight it |
+| "Show in source" button, Opt-Cmd-Left | Jump the editor to the source of the last spot clicked in the PDF, or of the middle of the visible page |
+| "Comment" button, Shift-Cmd-M, or right-click in the PDF | Write a comment on the selected PDF text (or the clicked spot); it is inserted in the source as `\todo{…}`, `\todo[inline]{…}`, or a note macro the document defines |
+| Cmd-T (also Cmd-Return) | Recompile. Nothing else compiles unless "Compile Automatically" is switched on |
+| Notes tab in the sidebar, Shift-Cmd-T | Every todo note in the project, grouped by signature or label; click to jump, hover for Resolve with Claude and Remove |
+| Double-click or Cmd-click in the PDF | Jump to that exact source line. Never opens another application: where SyncTeX points at a temporary file (the `comment` package's `comment.cut`, used by the PoPETs template), the clicked words are searched for in the main document instead |
+| Esc or Ctrl-Space | Complete commands, `\cite` keys, `\ref` labels, file names |
+| Cmd-/ , Cmd-B, Cmd-I | Toggle comment, `\textbf`, `\textit` |
+| Cmd-F, Opt-Cmd-F | Find, find and replace |
+| Shift-Cmd-L | Errors, warnings, raw log |
+| Ctrl-Cmd-S | Show or hide the file list |
+
+## Details
+
+- Main document: the `.tex` with `\documentclass` (preferring `main.tex`); change it by
+  right-clicking a file. A `% !TEX root = ...` line in a sub-file is honoured.
+- Engine: automatic (XeLaTeX when the preamble loads `fontspec`, `polyglossia` or `bidi`, or a
+  `% !TEX program = ...` line says so; otherwise pdfLaTeX). Override it from the arrow next to
+  Recompile. A `latexmkrc` that sets `pdf_mode` wins.
+- Compiling: off by default unless you press Recompile. "Compile Automatically", in the arrow next to
+  Recompile and in the Typeset menu, turns on compiling after saves, outside edits and on opening a project.
+- Note macros: a one-line `\newcommand` that wraps `\todo`, such as
+  `\newcommand{\claude}[1]{\todo[color=violet!25]{#1}}`, is highlighted in the source in its own `color=`
+  (xcolor base names, `\definecolor`, `\colorlet` and mixes; other names fall back to the `\todo` yellow).
+- Coloured text: the source shows text in the colour the PDF gives it. This covers `\textcolor`,
+  `{\color{…} …}`, `\colorbox`, `\hl`, `\sout` and `\uline`, and any of the document's own macros whose
+  body does one of these to its argument, such as latexdiff's `\DIFdel` (red, struck out) and `\DIFadd`
+  (blue, underlined) or `\newcommand{\rev}[1]{\textcolor{rev}{#1}}`. Colours the editor cannot read
+  against its background are lightened in Dark Mode or darkened in Light Mode. Names from xcolor's
+  `dvipsnames`/`svgnames` options are not known and are left uncoloured.
+- Auxiliary files are hidden from the file list, not deleted. "Remove Auxiliary Files" runs
+  `latexmk -c`.
+
+## Layout
+
+    Sources/MarginCall/   main.swift (app, menus), Model.swift (project, build, watching),
+                       Editor.swift, PDFPreview.swift, Views.swift, LogParser.swift,
+                       Theme.swift (colours, button styles), FileWatcher.swift, Support.swift,
+                       Changes.swift + LineDiff.swift (reviewing outside edits),
+                       Citations.swift + BibTeX.swift (lookup, .bib parsing),
+                       Checks.swift (submission checks),
+                       Referee.swift + ReviewText.swift (reviewer responses)
+    Resources/         Info.plist, AppIcon.icns
+    scripts/           make-icon.swift
+    build.sh           builds MarginCall.app (intermediate products go to ~/Library/Caches/MarginCall-build)
+
+## License
+
+MIT, see `LICENSE`.

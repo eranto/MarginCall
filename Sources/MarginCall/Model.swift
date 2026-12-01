@@ -1,0 +1,950 @@
+import AppKit
+import Combine
+
+struct FileNode: Identifiable, Hashable {
+    let path: String
+    let isDirectory: Bool
+    var children: [FileNode]?
+    var id: String { path }
+    var name: String { (path as NSString).lastPathComponent }
+    var ext: String { (path as NSString).pathExtension.lowercased() }
+}
+
+struct OutlineItem: Identifiable, Hashable {
+    let id: Int
+    let level: Int
+    let title: String
+    let line: Int
+}
+
+struct Banner: Equatable {
+    var text: String
+    var actionTitle: String?
+    var actionPath: String?
+    var isConflict = false
+    var opensChanges = false     // the action shows the Changes panel instead of a file
+}
+
+enum Engine: String, CaseIterable, Identifiable {
+    case auto, pdflatex, xelatex, lualatex
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .auto: return "Automatic"
+        case .pdflatex: return "pdfLaTeX"
+        case .xelatex: return "XeLaTeX"
+        case .lualatex: return "LuaLaTeX"
+        }
+    }
+    var flag: String {
+        switch self {
+        case .auto, .pdflatex: return "-pdf"
+        case .xelatex: return "-xelatex"
+        case .lualatex: return "-lualatex"
+        }
+    }
+}
+
+final class ProjectModel: ObservableObject {
+    static let auxExtensions: Set<String> = [
+        "aux", "log", "fls", "fdb_latexmk", "out", "toc", "lof", "lot", "bbl", "blg", "bcf", "nav", "snm", "vrb",
+        "xdv", "dvi", "idx", "ind", "ilg", "glo", "gls", "glg", "acn", "acr", "alg", "run.xml", "xml", "synctex",
+        "gz", "lol", "thm", "brf", "spl", "loa", "tdo", "ds_store", "bak", "cut",
+    ]
+    static let sourceExtensions: Set<String> = [
+        "tex", "bib", "sty", "cls", "bst", "tikz", "ltx", "def", "png", "jpg", "jpeg", "eps", "svg", "csv",
+    ]
+    static let textExtensions: Set<String> = [
+        "tex", "bib", "sty", "cls", "bst", "tikz", "ltx", "def", "txt", "md", "csv", "latexmkrc", "bbx", "cbx",
+        "json", "yaml", "yml", "py", "r", "sh", "gitignore", "",
+    ]
+
+    @Published var root: URL?
+    @Published var tree: [FileNode] = []
+    @Published var currentFile: URL?
+    @Published var mainFile: URL?
+    @Published var outline: [OutlineItem] = []
+    @Published var compiling = false
+    @Published var issues: [Issue] = []
+    @Published var rawLog = ""
+    @Published var hasPDF = false
+    @Published var status = ""
+    @Published var showLog = false
+    @Published var showRawLog = false
+    @Published var showSidebar = true
+    @Published var banner: Banner?
+    @Published var notes: [NoteItem] = []
+    @Published var sidebarTab = 0   // 0 files, 1 notes, 2 changes awaiting review, 3 referee reports
+    var notesGeneration = 0
+
+    // Outside edits awaiting review (Changes.swift)
+    @Published var changes: [ChangeHunk] = []
+    var baselines: [String: String] = [:]       // path → text as the author last accepted it
+    var lastSeen: [String: String] = [:]        // path → text as last read from or written to disk
+    var baselinesReady = false
+    var createdOutside: Set<String> = []
+    var rejectingChange = false
+
+    // Bibliography (Citations.swift)
+    var bibEntries: [(path: String, entry: BibEntry)] = []
+    var bibSummaries: [String: String] = [:]
+    var bibGeneration = 0
+
+    // Submission checks (Checks.swift)
+    @Published var checks: [CheckResult] = []
+    @Published var checksRunning = false
+    @Published var showChecks = false
+    @Published var checkSettings = CheckSettings()
+
+    // Referee reports (Referee.swift)
+    @Published var points: [ReviewPoint] = []
+    @Published var pointStates: [String: PointState] = [:]
+    var pointsGeneration = 0
+    @Published var autoCompile: Bool = UserDefaults.standard.object(forKey: "autoCompile") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(autoCompile, forKey: "autoCompile") }
+    }
+    @Published var engine: Engine = Engine(rawValue: UserDefaults.standard.string(forKey: "engine") ?? "") ?? .auto {
+        didSet { UserDefaults.standard.set(engine.rawValue, forKey: "engine") }
+    }
+
+    let editor = EditorController()
+    let pdf = PDFController()
+
+    private var watcher: FileWatcher?
+    private var process: Process?
+    private var pendingCompile = false
+    private var stoppedByUser = false
+    private var compileWork: DispatchWorkItem?
+    private var treeWork: DispatchWorkItem?
+    private var pdfWork: DispatchWorkItem?
+    private var bannerGeneration = 0
+    private var pollTimer: Timer?
+    private var activationObserver: NSObjectProtocol?
+
+    var errorCount: Int { issues.filter { $0.severity == .error }.count }
+    var warningCount: Int { issues.filter { $0.severity == .warning }.count }
+
+    init() {
+        editor.onSaved = { [weak self] in
+            guard let self else { return }
+            self.refreshOutline()
+            self.refreshNotes()
+            if self.currentFile?.pathExtension.lowercased() == "bib" { self.refreshBibliography() }
+            if self.autoCompile { self.compileWhenQuiet() }
+        }
+        editor.completionSource = { [weak self] kind in self?.completions(kind) ?? [] }
+        editor.onDidWrite = { [weak self] path, text in self?.authorWrote(path: path, text: text) }
+        editor.citationInfo = { [weak self] key in self?.bibSummaries[key] }
+        pdf.view.onComment = { [weak self] in self?.beginComment() }
+        pdf.view.onInverseSync = { [weak self] page, point in self?.syncToSource([(page: page, point: point)]) }
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            guard let self, self.root != nil else { return }
+            if self.editor.diskMayHaveChanged() || self.editor.conflictPending { self.currentFileMayHaveChanged() }
+        }
+        activationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.currentFileMayHaveChanged()
+        }
+    }
+
+    func shutdown() {
+        editor.saveNow(notify: false)
+        watcher?.stop()
+        watcher = nil
+        pollTimer?.invalidate()
+        if let o = activationObserver { NotificationCenter.default.removeObserver(o) }
+        compileWork?.cancel()
+        process?.terminate()
+    }
+
+    // MARK: Opening
+
+    func open(_ url: URL) {
+        let u = normURL(url)
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir) else { return }
+        let folder = isDir.boolValue ? u : u.deletingLastPathComponent()
+        if root?.path != folder.path {
+            editor.close()
+            watcher?.stop()
+            pdf.clear()
+            hasPDF = false
+            issues = []
+            rawLog = ""
+            status = ""
+            banner = nil
+            currentFile = nil
+            resetProjectState()
+            root = folder
+            tree = Self.buildTree(folder.path)
+            mainFile = savedMain() ?? detectMain(preferring: isDir.boolValue ? nil : u)
+            watcher = FileWatcher(url: folder) { [weak self] paths in self?.handleEvents(paths) }
+            Recents.add(folder)
+            snapshotBaselines()
+            refreshBibliography()
+            loadCheckSettings()
+            loadReviewPoints()
+            debugLog("opened \(folder.path) main=\(mainFile?.lastPathComponent ?? "-")")
+        }
+        let target: URL? = isDir.boolValue ? (mainFile ?? firstTexFile()) : u
+        if let target { openFile(target) }
+        refreshPDF()
+        refreshNotes()
+        if autoCompile, effectiveMain() != nil { compile() }
+    }
+
+    func openFile(_ url: URL, allowExternal: Bool = true) {
+        let u = normURL(url)
+        if u.path == currentFile?.path { return }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir), !isDir.boolValue else { return }
+        guard Self.textExtensions.contains(u.pathExtension.lowercased()) else {
+            if allowExternal { NSWorkspace.shared.open(u) }
+            return
+        }
+        guard editor.load(u) else { NSSound.beep(); return }
+        currentFile = u
+        refreshOutline()
+        updateGutterMarks()
+        updateChangeMarks()
+        DispatchQueue.main.async { self.editor.focus() }
+    }
+
+    private func firstTexFile() -> URL? {
+        func find(_ nodes: [FileNode]) -> String? {
+            for n in nodes where !n.isDirectory && n.ext == "tex" { return n.path }
+            for n in nodes { if let c = n.children, let r = find(c) { return r } }
+            return nil
+        }
+        return find(tree).map { URL(fileURLWithPath: $0) }
+    }
+
+    // MARK: Main document
+
+    private func savedMain() -> URL? {
+        guard let root, let rel = (UserDefaults.standard.dictionary(forKey: "mainFiles") as? [String: String])?[root.path]
+        else { return nil }
+        let u = root.appendingPathComponent(rel)
+        return FileManager.default.fileExists(atPath: u.path) ? normURL(u) : nil
+    }
+
+    func setMain(_ url: URL) {
+        guard let root else { return }
+        mainFile = url
+        var d = UserDefaults.standard.dictionary(forKey: "mainFiles") as? [String: String] ?? [:]
+        d[root.path] = String(url.path.dropFirst(root.path.count + 1))
+        UserDefaults.standard.set(d, forKey: "mainFiles")
+        pdf.clear()
+        hasPDF = false
+        refreshPDF()
+        if autoCompile { compile() }
+    }
+
+    private static func hasDocumentClass(_ text: String) -> Bool {
+        for line in text.split(separator: "\n", omittingEmptySubsequences: true).prefix(400) {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("%") { continue }
+            if t.contains("\\documentclass") { return true }
+        }
+        return false
+    }
+
+    private func detectMain(preferring file: URL?) -> URL? {
+        if let file, file.pathExtension.lowercased() == "tex", let t = readTextFile(file)?.text {
+            if let r = Self.magicRoot(t, relativeTo: file) { return r }
+            if Self.hasDocumentClass(t) { return file }
+        }
+        var candidates: [String] = []
+        func collect(_ nodes: [FileNode], depth: Int) {
+            for n in nodes {
+                if n.isDirectory { if depth < 2, let c = n.children { collect(c, depth: depth + 1) } }
+                else if n.ext == "tex", let t = readTextFile(URL(fileURLWithPath: n.path))?.text, Self.hasDocumentClass(t) {
+                    candidates.append(n.path)
+                }
+            }
+        }
+        collect(tree, depth: 0)
+        let preferred = ["main.tex", "paper.tex", "thesis.tex", "manuscript.tex", "article.tex"]
+        let depthOf: (String) -> Int = { $0.components(separatedBy: "/").count }
+        let best = candidates.min { a, b in
+            let ra = (depthOf(a), preferred.firstIndex(of: (a as NSString).lastPathComponent.lowercased()) ?? 99, a)
+            let rb = (depthOf(b), preferred.firstIndex(of: (b as NSString).lastPathComponent.lowercased()) ?? 99, b)
+            return ra < rb
+        }
+        return best.map { URL(fileURLWithPath: $0) }
+    }
+
+    private static let rootRe = try! NSRegularExpression(pattern: #"(?m)^%\s*!\s*TEX\s+root\s*=\s*(.+?)\s*$"#, options: [.caseInsensitive])
+    private static let programRe = try! NSRegularExpression(pattern: #"(?m)^%\s*!\s*TEX\s+(?:TS-)?program\s*=\s*(\w+)"#, options: [.caseInsensitive])
+
+    private static func magicRoot(_ text: String, relativeTo file: URL) -> URL? {
+        let head = String(text.prefix(2000))
+        guard let m = rootRe.firstMatch(in: head, range: NSRange(location: 0, length: (head as NSString).length)) else { return nil }
+        let rel = (head as NSString).substring(with: m.range(at: 1))
+        let u = URL(fileURLWithPath: rel, relativeTo: file.deletingLastPathComponent()).standardizedFileURL
+        return FileManager.default.fileExists(atPath: u.path) ? normURL(u) : nil
+    }
+
+    func effectiveMain() -> URL? {
+        if let cur = editor.fileURL, cur.pathExtension.lowercased() == "tex",
+           let r = Self.magicRoot(editor.text, relativeTo: cur) { return r }
+        if let m = mainFile, FileManager.default.fileExists(atPath: m.path) { return m }
+        if let cur = editor.fileURL, cur.pathExtension.lowercased() == "tex", Self.hasDocumentClass(editor.text) { return cur }
+        return nil
+    }
+
+    var pdfURL: URL? { effectiveMain()?.deletingPathExtension().appendingPathExtension("pdf") }
+
+    // MARK: File tree
+
+    static func buildTree(_ dir: String, depth: Int = 0) -> [FileNode] {
+        let fm = FileManager.default
+        guard depth < 6, let names = try? fm.contentsOfDirectory(atPath: dir), names.count < 3000 else { return [] }
+        var nodes: [FileNode] = []
+        for name in names {
+            if name.hasPrefix(".") || name.hasPrefix("~$") || name.hasSuffix(".synctex.gz") || name.hasSuffix("(busy)") { continue }
+            let path = dir + "/" + name
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: path, isDirectory: &isDir) else { continue }
+            let ext = (name as NSString).pathExtension.lowercased()
+            if isDir.boolValue {
+                if ext == "app" || name == "node_modules" { continue }
+                nodes.append(FileNode(path: path, isDirectory: true, children: buildTree(path, depth: depth + 1)))
+            } else {
+                if auxExtensions.contains(ext) { continue }
+                nodes.append(FileNode(path: path, isDirectory: false, children: nil))
+            }
+        }
+        return nodes.sorted {
+            if $0.isDirectory != $1.isDirectory { return $0.isDirectory }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
+
+    private func scheduleTreeReload() {
+        treeWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, let root = self.root else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let t = Self.buildTree(root.path)
+                DispatchQueue.main.async {
+                    if self.root?.path == root.path, t != self.tree { self.tree = t }
+                }
+            }
+        }
+        treeWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: w)
+    }
+
+    // MARK: Watching the folder
+
+    private func handleEvents(_ paths: [String]) {
+        guard root != nil else { return }
+        var externalSources: [URL] = []
+        var treeDirty = false
+        var currentTouched = false
+        for raw in paths {
+            let path = normPath(raw)
+            let name = (path as NSString).lastPathComponent
+            let ext = (name as NSString).pathExtension.lowercased()
+            if name.hasPrefix(".") || path.contains("/.git/") || name.hasSuffix(".synctex.gz") { continue }
+            if Self.auxExtensions.contains(ext) { continue }
+            treeDirty = true
+            if ext == "pdf" {
+                if path == pdfURL?.path, !compiling { schedulePDFReload() }
+                continue
+            }
+            if path == editor.fileURL?.path { currentTouched = true }
+            else if Self.sourceExtensions.contains(ext) {
+                // The app's own writes (rejecting a change, adding a citation) are not outside edits.
+                if Self.trackedExtensions.contains(ext), let seen = lastSeen[path],
+                   readTextFile(URL(fileURLWithPath: path))?.text == seen { continue }
+                externalSources.append(URL(fileURLWithPath: path))
+            }
+        }
+        if treeDirty { scheduleTreeReload() }
+        if !externalSources.isEmpty {
+            refreshNotes()
+            if externalSources.contains(where: { $0.pathExtension.lowercased() == "bib" }) { refreshBibliography() }
+        }
+        if currentTouched { currentFileMayHaveChanged() }
+        var pending = 0
+        for u in externalSources { pending += noteOutsideChange(u.path) }
+        if let other = externalSources.last {
+            debugLog("external change \(other.lastPathComponent) hunks=\(pending)")
+            let canShow = Self.textExtensions.contains(other.pathExtension.lowercased())
+                && FileManager.default.fileExists(atPath: other.path)
+            if pending > 0 {
+                showBanner(Banner(text: "\(other.lastPathComponent) changed on disk · \(pending) change\(pending == 1 ? "" : "s") to review",
+                                  actionTitle: "Review", opensChanges: true))
+            } else {
+                showBanner(Banner(text: "\(other.lastPathComponent) changed on disk",
+                                  actionTitle: canShow ? "Show" : nil, actionPath: canShow ? other.path : nil))
+            }
+            if autoCompile { scheduleCompile(after: 2.0) }
+        }
+    }
+
+    private func resetProjectState() {
+        changes = []
+        baselines = [:]
+        lastSeen = [:]
+        baselinesReady = false
+        createdOutside = []
+        bibEntries = []
+        bibSummaries = [:]
+        checks = []
+        points = []
+        pointStates = [:]
+        sidebarTab = 0
+        editor.setChangeMarks(added: [], removedAt: [])
+    }
+
+    /// Pulls in an outside edit of the open file (Claude Code, git, another editor).
+    func currentFileMayHaveChanged() {
+        switch editor.checkDisk() {
+        case .none:
+            break
+        case .reloaded(let n):
+            debugLog("reloaded \(currentFile?.lastPathComponent ?? "?") changedLines=\(n)")
+            let name = currentFile?.lastPathComponent ?? "File"
+            refreshNotes()
+            if currentFile?.pathExtension.lowercased() == "bib" { refreshBibliography() }
+            let pending = currentFile.map { noteOutsideChange($0.path) } ?? 0
+            if pending > 0 {
+                showBanner(Banner(text: "\(name) was updated on disk · \(pending) change\(pending == 1 ? "" : "s") to review",
+                                  actionTitle: "Review", opensChanges: true))
+            } else {
+                showBanner(Banner(text: "\(name) was updated on disk · \(n) line\(n == 1 ? "" : "s") changed"))
+            }
+            refreshOutline()
+            if autoCompile { scheduleCompile(after: 2.0) }
+        case .conflict:
+            if banner?.isConflict != true {
+                debugLog("conflict")
+                banner = Banner(text: "\(currentFile?.lastPathComponent ?? "This file") changed on disk while you had unsaved edits.",
+                                isConflict: true)
+            }
+        }
+    }
+
+    func resolveConflict(useDisk: Bool) {
+        editor.resolveConflict(useDisk: useDisk)
+        if useDisk, let f = currentFile { noteOutsideChange(f.path) }
+        banner = nil
+        refreshOutline()
+        if autoCompile { scheduleCompile(after: 0.5) }
+    }
+
+    func showBanner(_ b: Banner) {
+        if banner?.isConflict == true { return }
+        banner = b
+        bannerGeneration += 1
+        let g = bannerGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+            guard let self, self.bannerGeneration == g, self.banner?.isConflict != true else { return }
+            self.banner = nil
+        }
+    }
+
+    // MARK: Compiling
+
+    func scheduleCompile(after delay: TimeInterval) {
+        compileWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in self?.compileWhenQuiet() }
+        compileWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: w)
+    }
+
+    /// Compiles unless another latexmk is already building this folder, in which case it waits its turn.
+    func compileWhenQuiet() {
+        guard !compiling, let main = effectiveMain() else { compile(); return }
+        let dir = main.deletingLastPathComponent()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let busy = TeX.foreignBuildRunning(in: dir)
+            DispatchQueue.main.async {
+                if busy {
+                    self.status = "Waiting for another build to finish…"
+                    self.scheduleCompile(after: 1.0)
+                } else {
+                    self.compile()
+                }
+            }
+        }
+    }
+
+    private func engineArguments(for main: URL) -> [String] {
+        let dir = main.deletingLastPathComponent()
+        for rc in ["latexmkrc", ".latexmkrc"] {
+            if let t = try? String(contentsOf: dir.appendingPathComponent(rc), encoding: .utf8), t.contains("pdf_mode"), engine == .auto {
+                return []
+            }
+        }
+        if engine != .auto { return [engine.flag] }
+        let text = (main.path == editor.fileURL?.path) ? editor.text : (readTextFile(main)?.text ?? "")
+        let head = String(text.prefix(20000))
+        if let m = Self.programRe.firstMatch(in: head, range: NSRange(location: 0, length: (head as NSString).length)) {
+            let prog = (head as NSString).substring(with: m.range(at: 1)).lowercased()
+            if prog.contains("xe") { return [Engine.xelatex.flag] }
+            if prog.contains("lua") { return [Engine.lualatex.flag] }
+            return [Engine.pdflatex.flag]
+        }
+        for marker in ["{fontspec}", "{polyglossia}", "{unicode-math}", "{xeCJK}", "{bidi}"] where head.contains(marker) {
+            return [Engine.xelatex.flag]
+        }
+        return [Engine.pdflatex.flag]
+    }
+
+    private func syncDataIsStale(for main: URL) -> Bool {
+        let base = main.deletingPathExtension()
+        func stamp(_ ext: String) -> Date? {
+            (try? FileManager.default.attributesOfItem(atPath: base.appendingPathExtension(ext).path))?[.modificationDate] as? Date
+        }
+        guard let pdf = stamp("pdf") else { return false }
+        guard let sync = stamp("synctex.gz") else { return true }
+        return pdf.timeIntervalSince(sync) > 3
+    }
+
+    func compile() {
+        compileWork?.cancel()
+        editor.saveNow(notify: false)
+        guard root != nil else { return }
+        guard let main = effectiveMain() else {
+            status = "No main document: add a .tex file with \\documentclass"
+            return
+        }
+        if compiling { pendingCompile = true; return }
+        guard let latexmk = TeX.find("latexmk") else {
+            status = "latexmk not found. Install MacTeX to compile."
+            return
+        }
+        let outFile = FileManager.default.temporaryDirectory.appendingPathComponent("margincall-\(UUID().uuidString).out")
+        FileManager.default.createFile(atPath: outFile.path, contents: nil)
+        guard let handle = try? FileHandle(forWritingTo: outFile) else { return }
+
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: latexmk)
+        // A PDF built elsewhere without SyncTeX leaves the sync data missing or stale: force a full run then.
+        let force = syncDataIsStale(for: main) ? ["-g"] : []
+        p.arguments = ["-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + force + engineArguments(for: main) + [main.lastPathComponent]
+        p.currentDirectoryURL = main.deletingLastPathComponent()
+        p.environment = TeX.environment
+        p.standardOutput = handle
+        p.standardError = handle
+        p.standardInput = FileHandle.nullDevice
+        let start = Date()
+        p.terminationHandler = { [weak self] proc in
+            DispatchQueue.main.async {
+                try? handle.close()
+                let out = (try? Data(contentsOf: outFile)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+                try? FileManager.default.removeItem(at: outFile)
+                self?.compileFinished(main: main, status: proc.terminationStatus, output: out, started: start)
+            }
+        }
+        do {
+            try p.run()
+            process = p
+            compiling = true
+            stoppedByUser = false
+            status = "Compiling \(main.lastPathComponent)…"
+            debugLog("compile start \(p.arguments!.joined(separator: " "))")
+        } catch {
+            status = "Could not start latexmk: \(error.localizedDescription)"
+        }
+    }
+
+    func stop() {
+        guard let p = process, p.isRunning else { return }
+        stoppedByUser = true
+        pendingCompile = false
+        runTool("/usr/bin/pkill", ["-P", "\(p.processIdentifier)"])
+        p.terminate()
+    }
+
+    private func compileFinished(main: URL, status code: Int32, output: String, started: Date) {
+        compiling = false
+        process = nil
+        let dir = main.deletingLastPathComponent()
+        let logURL = main.deletingPathExtension().appendingPathExtension("log")
+        let logText = (try? Data(contentsOf: logURL)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+        var found = LogParser.parse(logText, baseDir: dir)
+        if code != 0, !stoppedByUser, !found.contains(where: { $0.severity == .error }) {
+            let tail = output.split(separator: "\n").suffix(6).joined(separator: " ")
+            found.insert(Issue(severity: .error, message: "latexmk exited with status \(code). \(tail)", file: nil, line: nil), at: 0)
+        }
+        issues = found
+        let combined = "──── latexmk ────\n" + output + "\n──── \(logURL.lastPathComponent) ────\n" + logText
+        rawLog = combined.count > 300_000 ? "[…truncated…]\n" + String(combined.suffix(300_000)) : combined
+        updateGutterMarks()
+
+        let pdfUpdated = refreshPDF()
+        let elapsed = String(format: "%.1fs", Date().timeIntervalSince(started))
+        let errors = errorCount
+        if stoppedByUser {
+            status = "Stopped"
+        } else if errors > 0 {
+            status = "\(errors) error\(errors == 1 ? "" : "s") · \(elapsed)"
+            if !pdfUpdated || !hasPDF { showLog = true; showRawLog = false }
+        } else {
+            let f = DateFormatter()
+            f.dateFormat = "HH:mm:ss"
+            status = "Compiled \(f.string(from: Date())) · \(elapsed) · \(pdf.pageCount) page\(pdf.pageCount == 1 ? "" : "s")"
+        }
+        debugLog("compile done code=\(code) errors=\(errors) warnings=\(warningCount) pages=\(pdf.pageCount) status=\(status)")
+        if pendingCompile {
+            pendingCompile = false
+            compile()
+        }
+    }
+
+    private var loadedPDFStamp: Date?
+
+    /// Reloads the preview if the PDF on disk is newer than the one shown. Returns true when it was reloaded.
+    @discardableResult
+    func refreshPDF() -> Bool {
+        guard let url = pdfURL, FileManager.default.fileExists(atPath: url.path) else {
+            if hasPDF { pdf.clear(); hasPDF = false }
+            loadedPDFStamp = nil
+            return false
+        }
+        let stamp = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        if hasPDF, stamp == loadedPDFStamp { return false }
+        if pdf.load(url) {
+            hasPDF = true
+            loadedPDFStamp = stamp
+            return true
+        }
+        return false
+    }
+
+    private func schedulePDFReload() {
+        pdfWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, !self.compiling else { return }
+            if self.refreshPDF() { debugLog("pdf reloaded from foreign build pages=\(self.pdf.pageCount)") }
+        }
+        pdfWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: w)
+    }
+
+    func cleanAuxiliaryFiles() {
+        guard !compiling, let main = effectiveMain(), let latexmk = TeX.find("latexmk") else { return }
+        DispatchQueue.global().async {
+            runTool(latexmk, ["-c", main.lastPathComponent], cwd: main.deletingLastPathComponent(), env: TeX.environment)
+            DispatchQueue.main.async { self.status = "Auxiliary files removed" }
+        }
+    }
+
+    // MARK: Issues, outline
+
+    func updateGutterMarks() {
+        var marks: [Int: Issue.Severity] = [:]
+        for issue in issues {
+            guard let line = issue.line, let f = issue.file, f.path == currentFile?.path else { continue }
+            if let existing = marks[line], existing.rawValue <= issue.severity.rawValue { continue }
+            marks[line] = issue.severity
+        }
+        editor.gutter.marks = marks
+    }
+
+    func jump(to issue: Issue) {
+        guard let f = issue.file else { return }
+        openFile(f)
+        if let line = issue.line, currentFile?.path == f.path { editor.goTo(line: line) }
+    }
+
+    private static let outlineRe = try! NSRegularExpression(
+        pattern: #"^\s*\\(part|chapter|section|subsection|subsubsection)\*?\s*(?:\[[^\]]*\])?\{([^}]*)\}?"#)
+
+    func refreshOutline() {
+        guard currentFile?.pathExtension.lowercased() == "tex" else { outline = []; return }
+        let levels = ["part": 0, "chapter": 0, "section": 0, "subsection": 1, "subsubsection": 2]
+        var items: [OutlineItem] = []
+        var n = 0
+        for line in editor.text.components(separatedBy: "\n") {
+            n += 1
+            guard line.contains("\\"), let m = Self.outlineRe.firstMatch(in: line, range: NSRange(location: 0, length: (line as NSString).length)) else { continue }
+            let kind = (line as NSString).substring(with: m.range(at: 1))
+            let title = (line as NSString).substring(with: m.range(at: 2))
+            items.append(OutlineItem(id: n, level: levels[kind] ?? 0, title: title.isEmpty ? kind : title, line: n))
+        }
+        if items != outline { outline = items }
+    }
+
+    // MARK: Completion data
+
+    func allFiles(withExtensions exts: Set<String>) -> [String] {
+        var out: [String] = []
+        func walk(_ nodes: [FileNode]) {
+            for n in nodes {
+                if let c = n.children { walk(c) } else if exts.contains(n.ext) { out.append(n.path) }
+            }
+        }
+        walk(tree)
+        return out
+    }
+
+    private func matches(_ pattern: String, in files: [String]) -> [String] {
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return [] }
+        var out: [String] = []
+        for f in files.prefix(200) {
+            let text = f == editor.fileURL?.path ? editor.text : (readTextFile(URL(fileURLWithPath: f))?.text ?? "")
+            let ns = text as NSString
+            re.enumerateMatches(in: text, range: NSRange(location: 0, length: ns.length)) { m, _, _ in
+                if let m { out.append(ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces)) }
+            }
+        }
+        return out
+    }
+
+    private func completions(_ kind: CompletionKind) -> [String] {
+        guard let root, let main = effectiveMain() ?? currentFile else { return [] }
+        let base = main.deletingLastPathComponent().path
+        func relative(_ p: String) -> String {
+            p.hasPrefix(base + "/") ? String(p.dropFirst(base.count + 1)) : String(p.dropFirst(root.path.count + 1))
+        }
+        switch kind {
+        case .citation:
+            return matches(#"@\w+\s*\{\s*([^,\s}]+)\s*,"#, in: allFiles(withExtensions: ["bib"]))
+                + matches(#"\\bibitem(?:\[[^\]]*\])?\{([^}]+)\}"#, in: allFiles(withExtensions: ["tex"]))
+        case .reference:
+            return matches(#"\\label\{([^}]+)\}"#, in: allFiles(withExtensions: ["tex"]))
+        case .environment:
+            return matches(#"\\newenvironment\{([^}]+)\}"#, in: allFiles(withExtensions: ["tex", "sty", "cls"]))
+        case .texFile:
+            return allFiles(withExtensions: ["tex"]).map { (relative($0) as NSString).deletingPathExtension }
+        case .graphic:
+            return allFiles(withExtensions: ["png", "jpg", "jpeg", "pdf", "eps"]).map(relative)
+                .filter { $0 != relative(pdfURL?.path ?? "") }
+        }
+    }
+
+    // MARK: SyncTeX
+
+    func syncToPDF() {
+        guard hasPDF, let file = editor.fileURL, let main = effectiveMain(), let pdfURL,
+              let synctex = TeX.find("synctex") else { NSSound.beep(); return }
+        let line = editor.currentLine
+        let column = editor.currentColumn
+        let dir = main.deletingLastPathComponent()
+        var names = [file.path]
+        if file.path.hasPrefix(dir.path + "/") {
+            let rel = String(file.path.dropFirst(dir.path.count + 1))
+            names += [dir.path + "/./" + rel, "./" + rel, rel]
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            for name in names {
+                let r = runTool(synctex, ["view", "-i", "\(line):\(column):\(name)", "-o", pdfURL.path], cwd: dir, env: TeX.environment)
+                var values: [String: Double] = [:]
+                for l in r.output.split(separator: "\n") {
+                    let parts = l.split(separator: ":", maxSplits: 1)
+                    if parts.count == 2, let v = Double(parts[1]), values[String(parts[0])] == nil { values[String(parts[0])] = v }
+                }
+                if let page = values["Page"], let h = values["h"], let v = values["v"] {
+                    DispatchQueue.main.async {
+                        debugLog("sync to pdf line \(line) -> page \(Int(page))")
+                        self.pdf.show(page: Int(page), h: CGFloat(h), v: CGFloat(v),
+                                      width: CGFloat(values["W"] ?? 0), height: CGFloat(values["H"] ?? 0))
+                    }
+                    return
+                }
+            }
+            DispatchQueue.main.async {
+                if self.syncDataIsStale(for: main) {
+                    if self.autoCompile { self.compile() }
+                    else { self.status = "PDF positions are out of date. Recompile to refresh them." }
+                } else { self.status = "No PDF location for this line" }
+            }
+        }
+    }
+
+    /// PDF to source, from a button: uses the last click in the PDF, or else whatever is in the middle of the view.
+    func syncFromPDF() {
+        guard hasPDF else { NSSound.beep(); return }
+        syncToSource(pdf.view.syncCandidates())
+    }
+
+    private func syncToSource(_ candidates: [(page: Int, point: CGPoint)]) {
+        guard let main = effectiveMain(), let pdfURL, let synctex = TeX.find("synctex") else { return }
+        let dir = main.deletingLastPathComponent()
+        // Text around each spot, read now because PDFKit wants the main thread.
+        let snippets = candidates.map { pdf.view.textAround(page: $0.page, point: $0.point) }
+        DispatchQueue.global(qos: .userInitiated).async {
+            for (i, c) in candidates.enumerated() {
+                let r = runTool(synctex, ["edit", "-o", "\(c.page):\(c.point.x):\(c.point.y):\(pdfURL.path)"], cwd: dir, env: TeX.environment)
+                var input: String?
+                var line: Int?
+                for l in r.output.split(separator: "\n") {
+                    if l.hasPrefix("Input:"), input == nil { input = String(l.dropFirst(6)) }
+                    if l.hasPrefix("Line:"), line == nil { line = Int(l.dropFirst(5)) }
+                }
+                guard let input, let line, line > 0 else { continue }
+                var url = URL(fileURLWithPath: input, relativeTo: dir).standardizedFileURL
+                var target = line
+                let ext = url.pathExtension.lowercased()
+                let editable = FileManager.default.fileExists(atPath: url.path)
+                    && Self.textExtensions.contains(ext) && !Self.auxExtensions.contains(ext)
+                if !editable {
+                    // SyncTeX points at a temporary file (the comment package's comment.cut, for one).
+                    // Find the same words in the real source instead; never hand the file to another app.
+                    guard let hit = Self.locate(snippets[i], in: main) else { continue }
+                    url = main
+                    target = hit
+                }
+                DispatchQueue.main.async {
+                    debugLog("sync to source \(url.lastPathComponent):\(target)")
+                    self.openFile(url, allowExternal: false)
+                    if self.currentFile?.path == normPath(url.path) { self.editor.goTo(line: target) }
+                }
+                return
+            }
+            DispatchQueue.main.async {
+                if self.syncDataIsStale(for: main) {
+                    if self.autoCompile { self.compile() }
+                    else { self.status = "PDF positions are out of date. Recompile to refresh them." }
+                } else { self.status = "No source location found for this part of the PDF" }
+            }
+        }
+    }
+
+    /// Line of `file` (1-based) holding a run of words from `snippet`, a stretch of PDF text centred on a click.
+    /// Tries the runs nearest the centre first and prefers one that occurs exactly once.
+    static func locate(_ snippet: (words: [String], centre: Int)?, in file: URL) -> Int? {
+        guard let snippet, let text = readTextFile(file)?.text else { return nil }
+        let ns = text as NSString
+        let words = snippet.words
+        var fallback: Int?
+        for size in [5, 4, 3] where words.count >= size {
+            let starts = (0...(words.count - size)).sorted {
+                abs($0 + size / 2 - snippet.centre) < abs($1 + size / 2 - snippet.centre)
+            }
+            for s in starts {
+                let run = words[s..<(s + size)]
+                if run.contains(where: { $0.isEmpty }) { continue }
+                let pattern = run.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "[^A-Za-z0-9\\n]+")
+                guard let re = try? NSRegularExpression(pattern: "(?<![A-Za-z0-9])" + pattern + "(?![A-Za-z0-9])",
+                                                        options: [.caseInsensitive]) else { continue }
+                let found = re.matches(in: text, range: NSRange(location: 0, length: ns.length))
+                guard let first = found.first else { continue }
+                let lineNo = ns.substring(to: first.range.location).components(separatedBy: "\n").count
+                if found.count == 1 { return lineNo }
+                if fallback == nil { fallback = lineNo }
+            }
+        }
+        return fallback
+    }
+
+    // MARK: File operations
+
+    func newFile() {
+        guard let root else { return }
+        guard let name = promptForName(title: "New File", message: "Name, relative to the project folder (for example sections/intro.tex).",
+                                       defaultValue: "untitled.tex") else { return }
+        let url = root.appendingPathComponent(name)
+        guard url.standardizedFileURL.path.hasPrefix(root.path + "/") else { NSSound.beep(); return }
+        if !FileManager.default.fileExists(atPath: url.path) {
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            guard FileManager.default.createFile(atPath: url.path, contents: Data()) else { NSSound.beep(); return }
+        }
+        tree = Self.buildTree(root.path)
+        openFile(url)
+    }
+
+    func rename(_ path: String) {
+        let old = URL(fileURLWithPath: path)
+        guard let name = promptForName(title: "Rename", message: "New name for \(old.lastPathComponent)", defaultValue: old.lastPathComponent),
+              !name.contains("/") else { return }
+        let new = old.deletingLastPathComponent().appendingPathComponent(name)
+        guard !FileManager.default.fileExists(atPath: new.path) else { NSSound.beep(); return }
+        let wasCurrent = currentFile?.path == old.path
+        let wasMain = mainFile?.path == old.path
+        if wasCurrent { editor.close(); currentFile = nil }
+        do { try FileManager.default.moveItem(at: old, to: new) } catch { NSSound.beep(); return }
+        if let root { tree = Self.buildTree(root.path) }
+        if wasMain { setMain(normURL(new)) }
+        if wasCurrent { openFile(new) }
+    }
+
+    func trash(_ path: String) {
+        let url = URL(fileURLWithPath: path)
+        let alert = NSAlert()
+        alert.messageText = "Move “\(url.lastPathComponent)” to the Trash?"
+        alert.addButton(withTitle: "Move to Trash")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        if currentFile?.path == path { editor.close(); currentFile = nil; outline = [] }
+        try? FileManager.default.trashItem(at: url, resultingItemURL: nil)
+        if let root { tree = Self.buildTree(root.path) }
+    }
+
+    private var menuActions: [MenuAction] = []
+
+    /// Pops up the Claude Code menu: new session, continue the latest, or resume any earlier session of this folder.
+    func showClaudeMenu() {
+        guard let root else { return }
+        let sessions = ClaudeSessions.list(for: root)
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menuActions = []
+        func add(_ title: String, _ handler: @escaping () -> Void) {
+            let action = MenuAction(handler)
+            menuActions.append(action)
+            let item = NSMenuItem(title: title, action: #selector(MenuAction.run(_:)), keyEquivalent: "")
+            item.target = action
+            menu.addItem(item)
+        }
+        func label(_ title: String) {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        }
+        add("New Session") { [weak self] in self?.openClaudeCode() }
+        if !sessions.isEmpty {
+            add("Continue Most Recent Session") { [weak self] in self?.openClaudeCode(arguments: "--continue") }
+        }
+        menu.addItem(.separator())
+        if sessions.isEmpty {
+            label("No earlier sessions for this folder")
+        } else {
+            label("Resume a session")
+            let relative = RelativeDateTimeFormatter()
+            relative.unitsStyle = .abbreviated
+            for s in sessions {
+                let when = relative.localizedString(for: s.modified, relativeTo: Date())
+                add("\(s.title)  ·  \(when)") { [weak self] in self?.openClaudeCode(arguments: "--resume " + s.id) }
+            }
+        }
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+
+    func continueClaudeCode() {
+        guard let root else { return }
+        openClaudeCode(arguments: ClaudeSessions.list(for: root, limit: 1).isEmpty ? "" : "--continue")
+    }
+
+    /// Opens Terminal in the project folder and starts Claude Code there, optionally resuming a session.
+    func openClaudeCode(arguments: String = "", prompt: String? = nil) {
+        guard let root else { return }
+        // Only flags this app builds itself reach the shell: "--continue" or "--resume <uuid>".
+        let parts = arguments.split(separator: " ").map(String.init)
+        let safe = parts.isEmpty || parts == ["--continue"]
+            || (parts.count == 2 && parts[0] == "--resume" && UUID(uuidString: parts[1]) != nil)
+        guard safe else { NSSound.beep(); return }
+        let command = (["claude"] + parts).joined(separator: " ")
+        let script = FileManager.default.temporaryDirectory.appendingPathComponent("margincall-claude-\(UUID().uuidString.prefix(8)).command")
+        let quoted = "'" + root.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        var body = "#!/bin/zsh\ncd \(quoted) || exit 1\nrm -f \"$0\"\nexec /bin/zsh -i -c '\(command)'\n"
+        if let prompt {
+            // The prompt travels in a file and an environment variable, so none of its characters meet the shell.
+            let promptFile = FileManager.default.temporaryDirectory.appendingPathComponent("margincall-prompt-\(UUID().uuidString.prefix(8)).txt")
+            guard (try? prompt.write(to: promptFile, atomically: true, encoding: .utf8)) != nil else { NSSound.beep(); return }
+            body = "#!/bin/zsh\ncd \(quoted) || exit 1\nrm -f \"$0\"\nexport MARGINCALL_PROMPT=\"$(cat '\(promptFile.path)')\"\nrm -f '\(promptFile.path)'\n"
+                + "exec /bin/zsh -i -c '\(command) \"$MARGINCALL_PROMPT\"'\n"
+        }
+        do {
+            try body.write(to: script, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+            NSWorkspace.shared.open(script)
+        } catch { NSSound.beep() }
+    }
+}
