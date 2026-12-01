@@ -49,6 +49,10 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     required init?(coder: NSCoder) { fatalError() }
 
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        model.confirmDiscardingUnsavedEdits(toDo: "close the window")
+    }
+
     func windowWillClose(_ notification: Notification) {
         model.shutdown()
         onClose?(self)
@@ -60,8 +64,8 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     // Menu actions (reached through the responder chain)
 
-    @objc func saveDocument(_ sender: Any?) { if model.autoCompile { model.compile() } else { model.editor.saveNow() } }
-    @objc func recompile(_ sender: Any?) { model.compile() }
+    @objc func saveDocument(_ sender: Any?) { if model.autoCompile { model.compile(asked: true) } else { model.editor.saveNow() } }
+    @objc func recompile(_ sender: Any?) { model.compile(asked: true) }
     @objc func stopCompile(_ sender: Any?) { model.stop() }
     @objc func toggleAutoCompile(_ sender: Any?) { model.autoCompile.toggle() }
     @objc func cleanAux(_ sender: Any?) { model.cleanAuxiliaryFiles() }
@@ -227,6 +231,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        for c in controllers where !c.model.confirmDiscardingUnsavedEdits(toDo: "quit") {
+            c.window?.makeKeyAndOrderFront(nil)
+            return .terminateCancel
+        }
+        return .terminateNow
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
         controllers.forEach { $0.model.shutdown() }

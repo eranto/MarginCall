@@ -13,15 +13,19 @@ func debugLog(_ s: String) {
     let line = "\(Date().timeIntervalSince1970) \(s)\n"
     if let h = FileHandle(forWritingAtPath: p) {
         h.seekToEndOfFile()
-        h.write(line.data(using: .utf8)!)
+        h.write(Data(line.utf8))
         try? h.close()
     } else {
         try? line.write(toFile: p, atomically: false, encoding: .utf8)
     }
 }
 
+/// Runs a helper tool and returns its exit status and combined output. A tool that has not finished
+/// after `timeout` seconds is killed, so a hung helper (lsof on a dead network mount, say) cannot
+/// stall the caller for good; its status is then non-zero.
 @discardableResult
-func runTool(_ path: String, _ args: [String], cwd: URL? = nil, env: [String: String]? = nil) -> (status: Int32, output: String) {
+func runTool(_ path: String, _ args: [String], cwd: URL? = nil, env: [String: String]? = nil,
+             timeout: TimeInterval = 30) -> (status: Int32, output: String) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: path)
     p.arguments = args
@@ -32,9 +36,51 @@ func runTool(_ path: String, _ args: [String], cwd: URL? = nil, env: [String: St
     p.standardError = pipe
     p.standardInput = FileHandle.nullDevice
     do { try p.run() } catch { return (-1, "\(error.localizedDescription)") }
+    let watchdog = DispatchWorkItem {
+        guard p.isRunning else { return }
+        p.terminate()
+        // SIGTERM can be ignored; SIGKILL cannot.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+            if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+        }
+    }
+    DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: watchdog)
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
     p.waitUntilExit()
+    watchdog.cancel()
     return (p.terminationStatus, String(decoding: data, as: UTF8.self))
+}
+
+/// Writes a file so that a crash, a full disk or a power cut cannot leave it half written: the bytes
+/// go to a hidden sibling first, which then takes the file's place in one step. Permissions, Finder
+/// tags and other attributes of the existing file are kept, and a symlink is written through, not replaced.
+func writeFileSafely(_ data: Data, to url: URL) throws {
+    let fm = FileManager.default
+    let dest = url.resolvingSymlinksInPath()
+    let dir = dest.deletingLastPathComponent()
+    guard fm.isWritableFile(atPath: dir.path) else {
+        // No room for a sibling (a read-only folder holding a writable file): write in place.
+        try data.write(to: dest)
+        return
+    }
+    // The leading dot keeps the file list and the folder watcher from noticing the temporary file.
+    let temp = dir.appendingPathComponent(".\(dest.lastPathComponent).margincall-\(UUID().uuidString.prefix(8)).tmp")
+    do {
+        try data.write(to: temp)
+        if fm.fileExists(atPath: dest.path) {
+            _ = try fm.replaceItemAt(dest, withItemAt: temp)
+        } else {
+            try fm.moveItem(at: temp, to: dest)
+        }
+    } catch {
+        try? fm.removeItem(at: temp)
+        throw error
+    }
+}
+
+/// Writes text in the given encoding, falling back to UTF-8 for characters the encoding cannot hold.
+func writeTextFile(_ text: String, to url: URL, encoding: String.Encoding) throws {
+    try writeFileSafely(text.data(using: encoding) ?? Data(text.utf8), to: url)
 }
 
 enum TeX {
@@ -60,10 +106,10 @@ enum TeX {
 
     /// True when some other latexmk (for example one started by Claude Code) is running in `dir`.
     static func foreignBuildRunning(in dir: URL) -> Bool {
-        let r = runTool("/usr/bin/pgrep", ["-f", "latexmk"])
+        let r = runTool("/usr/bin/pgrep", ["-f", "latexmk"], timeout: 5)
         let pids = r.output.split(separator: "\n").map(String.init).filter { Int($0) != nil }
         guard r.status == 0, !pids.isEmpty else { return false }
-        let l = runTool("/usr/sbin/lsof", ["-a", "-d", "cwd", "-Fn", "-p", pids.joined(separator: ",")])
+        let l = runTool("/usr/sbin/lsof", ["-a", "-d", "cwd", "-Fn", "-p", pids.joined(separator: ",")], timeout: 5)
         let target = normPath(dir.path)
         for line in l.output.split(separator: "\n") where line.hasPrefix("n") {
             if normPath(String(line.dropFirst())) == target { return true }

@@ -35,16 +35,34 @@ enum CitationLookup {
         return .title(s)
     }
 
+    /// Lookups keep nothing between requests: no cookies, no credentials, no cache on disk.
+    private static let session: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.httpCookieStorage = nil
+        c.httpShouldSetCookies = false
+        c.urlCredentialStorage = nil
+        c.urlCache = nil
+        c.requestCachePolicy = .reloadIgnoringLocalCacheData
+        c.timeoutIntervalForRequest = 20
+        c.timeoutIntervalForResource = 40
+        c.waitsForConnectivity = false
+        return URLSession(configuration: c)
+    }()
+    /// A bibliography record is a few kilobytes; anything far larger is not one.
+    private static let maxResponseBytes = 2_000_000
+
     private static func get(_ url: URL, accept: String?, done: @escaping (Data?, String?) -> Void) {
+        guard url.scheme == "https" else { done(nil, "Only secure (https) lookups are made."); return }
         var request = URLRequest(url: url, timeoutInterval: 20)
         if let accept { request.setValue(accept, forHTTPHeaderField: "Accept") }
         request.setValue("MarginCall (LaTeX editor)", forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: request) { data, response, error in
+        session.dataTask(with: request) { data, response, error in
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             DispatchQueue.main.async {
                 if let error { done(nil, error.localizedDescription) }
                 else if code == 404 { done(nil, "Nothing is registered under that identifier.") }
                 else if code >= 400 { done(nil, "The server answered with error \(code).") }
+                else if let data, data.count > maxResponseBytes { done(nil, "The server's answer was too large to be a reference.") }
                 else { done(data, nil) }
             }
         }.resume()

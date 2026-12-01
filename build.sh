@@ -34,7 +34,10 @@ if [ ! -f Resources/AppIcon.icns ]; then
 fi
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
-codesign --force --sign - "$APP" >/dev/null 2>&1 || echo "note: ad hoc signing failed; the app still runs locally"
+# Hardened runtime: no code injection through DYLD_* variables, no unsigned libraries loaded.
+codesign --force --options runtime --sign - "$APP" >/dev/null 2>&1 \
+    || codesign --force --sign - "$APP" >/dev/null 2>&1 \
+    || echo "note: ad hoc signing failed; the app still runs locally"
 
 rm -rf ./MarginCall.app
 ditto "$APP" ./MarginCall.app

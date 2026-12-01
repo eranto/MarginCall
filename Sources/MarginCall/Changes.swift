@@ -63,7 +63,7 @@ extension ProjectModel {
     func writeOwn(_ text: String, to path: String) -> Bool {
         let url = URL(fileURLWithPath: path)
         let enc = readTextFile(url)?.encoding ?? .utf8
-        guard (try? (text.data(using: enc) ?? Data(text.utf8)).write(to: url)) != nil else { return false }
+        guard (try? writeTextFile(text, to: url, encoding: enc)) != nil else { return false }
         authorWrote(path: path, text: text)
         return true
     }
@@ -149,7 +149,11 @@ extension ProjectModel {
         } else {
             let url = URL(fileURLWithPath: path)
             let enc = readTextFile(url)?.encoding ?? .utf8
-            guard (try? (text.data(using: enc) ?? Data(text.utf8)).write(to: url)) != nil else { NSSound.beep(); return }
+            do { try writeTextFile(text, to: url, encoding: enc) } catch {
+                NSSound.beep()
+                status = "\(url.lastPathComponent) could not be written: \(error.localizedDescription)"
+                return
+            }
             lastSeen[path] = text
             recomputeChanges(for: path)
         }

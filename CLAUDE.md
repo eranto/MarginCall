@@ -65,11 +65,14 @@ The central design problem is that Claude Code, git and `latexmk` change files u
 
 - Paths are compared as strings, so normalize with `normPath`/`normURL` (`Support.swift`) before storing or comparing; `/tmp` vs `/private/tmp` and symlinks otherwise cause missed matches.
 - Text positions are UTF-16 (`NSRange`, `NSString`) throughout, matching `NSTextView`. Lines are 1-based in the UI, issues and notes, and 0-based inside `LineHunk`.
-- Read source files with `readTextFile` (UTF-8 with Latin-1 fallback) and write back in the encoding that was read.
+- Read source files with `readTextFile` (UTF-8 with Latin-1 fallback) and write back in the encoding that was read. Write project files with `writeTextFile`/`writeFileSafely` (`Support.swift`), never a bare `Data.write`: they replace the file in one step, keep its permissions and attributes, and write through symlinks.
+- Paths that come from the project's own data (the TeX log, SyncTeX, `reviews.json`) are untrusted: open them with `openFile(_:allowExternal: false)` and keep them inside the project. Only the types in `externalViewExtensions` are ever handed to another app by a click.
+- Helper tools run through `runTool`, which has a timeout; pass a short one for calls made on the main thread.
 - Background work (PDF checks, baseline snapshots, bibliography parsing) hops to a global queue and back to main; several refreshers use a `…Generation` counter to drop stale results. All model state is mutated on the main thread.
 - Colours, fonts and button styles come from `Theme` (`Theme.swift`); do not hard-code them in views.
 - Preferences (`autoCompile`, `engine`, `editorFontSize`, recents) live in `UserDefaults`. Per-project data lives in `<project>/.margincall/` (`reviews.json`); the response letter is written to `<project>/response-letter.md`.
 - Compiling is off by default and only happens on explicit Recompile unless "Compile Automatically" is on. Preserve that: new code paths should call `scheduleCompile`/`compileWhenQuiet` only behind `autoCompile`.
+- Every path that starts `latexmk` in a project folder (compile, clean) must pass `latexmkrcIsTrusted` first: a project's `latexmkrc` is arbitrary Perl, trusted per folder and per content hash (`trustedLatexmkrc` in `UserDefaults`). A self-test run against a project with an untrusted `latexmkrc` stops at that prompt.
 - Network access is limited to the Add Citation lookup (doi.org, Crossref, arXiv), sending only what the author typed. The README promises this; do not add other network calls.
 
 ## Repository notes

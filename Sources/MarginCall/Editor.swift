@@ -233,8 +233,12 @@ final class EditorController: NSObject, NSTextViewDelegate, NSTextStorageDelegat
     // MARK: Loading and saving
 
     @discardableResult
-    func load(_ url: URL) -> Bool {
+    func load(_ url: URL, discardingUnsaved: Bool = false) -> Bool {
         saveNow()
+        // Edits that could not be written (a pending conflict, a failed save) must not be thrown away
+        // by switching files, unless the author has agreed to that.
+        guard !isDirty || discardingUnsaved else { return false }
+        saveFailing = false
         guard let (text, enc) = readTextFile(url) else { return false }
         conflictPending = false
         busy = true
@@ -307,19 +311,31 @@ final class EditorController: NSObject, NSTextViewDelegate, NSTextStorageDelegat
             conflictPending = true
             return false
         }
-        let data = text.data(using: encoding) ?? Data(text.utf8)
         do {
-            try data.write(to: url)
+            try writeTextFile(text, to: url, encoding: encoding)
             diskText = text
             lastMtime = mtime(url)
             setUnsaved(false)
+            saveFailing = false
             onDidWrite?(url.path, text)
             if notify { onSaved?() }
             return true
         } catch {
-            NSSound.beep()
+            reportSaveFailure(error)
             return false
         }
+    }
+
+    /// Called when the buffer could not be written, with a message for the author.
+    var onSaveFailed: ((String) -> Void)?
+    private var saveFailing = false
+
+    /// Tells the author once per run of failures; the autosave keeps retrying on later edits.
+    private func reportSaveFailure(_ error: Error) {
+        guard !saveFailing else { return }
+        saveFailing = true
+        NSSound.beep()
+        onSaveFailed?("\(fileURL?.lastPathComponent ?? "The file") could not be saved: \(error.localizedDescription)")
     }
 
     // MARK: External changes
@@ -353,12 +369,18 @@ final class EditorController: NSObject, NSTextViewDelegate, NSTextStorageDelegat
             if let (text, _) = readTextFile(url) { _ = applyExternal(text) }
         } else {
             let text = textView.string
-            if (try? (text.data(using: encoding) ?? Data(text.utf8)).write(to: url)) != nil {
+            do {
+                try writeTextFile(text, to: url, encoding: encoding)
                 diskText = text
                 lastMtime = mtime(url)
                 setUnsaved(false)
+                saveFailing = false
                 onDidWrite?(url.path, text)
                 onSaved?()
+            } catch {
+                // The buffer still differs from disk, so the next save attempt raises the conflict again.
+                saveFailing = false
+                reportSaveFailure(error)
             }
         }
     }

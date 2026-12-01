@@ -26,8 +26,18 @@ extension ProjectModel {
     var letterURL: URL? { root?.appendingPathComponent("response-letter.md") }
 
     func loadReviewPoints() {
-        guard let url = pointsURL, let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode([ReviewPoint].self, from: data) else { points = []; return }
+        guard let url = pointsURL, let data = try? Data(contentsOf: url) else { points = []; return }
+        guard let decoded = try? JSONDecoder().decode([ReviewPoint].self, from: data) else {
+            // Unreadable (damaged, or written by a newer version): set it aside, because the next save
+            // would otherwise replace it with an empty list.
+            let aside = url.deletingLastPathComponent().appendingPathComponent("reviews.unreadable.json")
+            try? FileManager.default.removeItem(at: aside)
+            if !data.isEmpty, (try? FileManager.default.copyItem(at: url, to: aside)) != nil {
+                status = "The saved reviews could not be read. A copy was kept as .margincall/\(aside.lastPathComponent)."
+            }
+            points = []
+            return
+        }
         points = decoded
         refreshPointStates()
     }
@@ -37,12 +47,22 @@ extension ProjectModel {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(points) else { return }
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: url)
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try writeFileSafely(data, to: url)
+        } catch {
+            status = "The reviews could not be saved: \(error.localizedDescription)"
+        }
         refreshPointStates()
     }
 
-    private func absolute(_ relative: String) -> String? { root.map { $0.appendingPathComponent(relative).path } }
+    /// A project-relative path from reviews.json as an absolute one. The file travels with the project,
+    /// so a path that climbs out of the project folder is refused.
+    private func absolute(_ relative: String) -> String? {
+        guard let root else { return nil }
+        let path = root.appendingPathComponent(relative).standardizedFileURL.path
+        return path.hasPrefix(root.path + "/") ? path : nil
+    }
 
     private func relative(_ path: String) -> String {
         guard let root, path.hasPrefix(root.path + "/") else { return (path as NSString).lastPathComponent }

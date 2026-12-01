@@ -21,6 +21,9 @@ Requires Xcode command line tools to build and MacTeX to compile documents.
 - When another file changes, a banner offers to show it, and the PDF is rebuilt if "Compile Automatically" is on.
 - If the file changes on disk while you have unsaved keystrokes (the editor autosaves after a 1.5 s pause in typing,
   so this window is small), a banner asks which version to keep. Nothing is overwritten silently.
+- Saves replace the file in one step, so a crash or a full disk cannot leave a half-written paper. If a
+  save fails, a banner says why and the edits stay in the editor; closing the window, quitting or
+  switching files asks before dropping edits that could not be saved.
 - If Claude Code runs its own `latexmk` in the folder, MarginCall waits for it to finish instead of
   building on top of it, then picks up the new PDF.
 - The "Claude Code" button (Shift-Cmd-K) opens Terminal in the project folder and starts `claude`.
@@ -86,11 +89,17 @@ whenever the paper or an answer changes. Points are stored in `.margincall/revie
 
 - Main document: the `.tex` with `\documentclass` (preferring `main.tex`); change it by
   right-clicking a file. A `% !TEX root = ...` line in a sub-file is honoured.
+- File list: clicking a text file opens it in the editor; a PDF or an image opens in its default app.
+  Any other kind of file (a script, an installer) is only selected in the Finder, so a click never runs
+  something that came with a project. "Open in Default App" in the right-click menu still opens anything.
 - Engine: automatic (XeLaTeX when the preamble loads `fontspec`, `polyglossia` or `bidi`, or a
   `% !TEX program = ...` line says so; otherwise pdfLaTeX). Override it from the arrow next to
   Recompile. A `latexmkrc` that sets `pdf_mode` wins.
 - Compiling: off by default unless you press Recompile. "Compile Automatically", in the arrow next to
   Recompile and in the Typeset menu, turns on compiling after saves, outside edits and on opening a project.
+- Project `latexmkrc`: latexmk runs a project's own `latexmkrc` as a script on every build. The first
+  time such a project would be compiled (or cleaned), MarginCall asks whether you trust it, and asks
+  again if the file changes. Until you agree, nothing is compiled.
 - Note macros: a one-line `\newcommand` that wraps `\todo`, such as
   `\newcommand{\claude}[1]{\todo[color=violet!25]{#1}}`, is highlighted in the source in its own `color=`
   (xcolor base names, `\definecolor`, `\colorlet` and mixes; other names fall back to the `\todo` yellow).

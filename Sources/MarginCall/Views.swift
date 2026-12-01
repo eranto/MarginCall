@@ -448,7 +448,7 @@ struct RecompileButton: View {
     var body: some View {
         HStack(spacing: 0) {
             Button {
-                if model.compiling { model.stop() } else { model.compile() }
+                if model.compiling { model.stop() } else { model.compile(asked: true) }
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: model.compiling ? "stop.fill" : "arrow.clockwise").font(Theme.font(10.5, .semibold))

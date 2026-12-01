@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CryptoKit
 
 struct FileNode: Identifiable, Hashable {
     let path: String
@@ -113,6 +114,7 @@ final class ProjectModel: ObservableObject {
     private var watcher: FileWatcher?
     private var process: Process?
     private var pendingCompile = false
+    private var declinedRC: String?     // folder + fingerprint of a latexmkrc the author declined to trust
     private var stoppedByUser = false
     private var compileWork: DispatchWorkItem?
     private var treeWork: DispatchWorkItem?
@@ -134,6 +136,10 @@ final class ProjectModel: ObservableObject {
         }
         editor.completionSource = { [weak self] kind in self?.completions(kind) ?? [] }
         editor.onDidWrite = { [weak self] path, text in self?.authorWrote(path: path, text: text) }
+        editor.onSaveFailed = { [weak self] message in
+            self?.status = message
+            self?.showBanner(Banner(text: message + " Your edits are still in the editor."))
+        }
         editor.citationInfo = { [weak self] key in self?.bibSummaries[key] }
         pdf.view.onComment = { [weak self] in self?.beginComment() }
         pdf.view.onInverseSync = { [weak self] page, point in self?.syncToSource([(page: page, point: point)]) }
@@ -154,8 +160,37 @@ final class ProjectModel: ObservableObject {
         pollTimer?.invalidate()
         if let o = activationObserver { NotificationCenter.default.removeObserver(o) }
         compileWork?.cancel()
-        process?.terminate()
+        if let p = process, p.isRunning {
+            // latexmk's children (pdflatex, biber) would otherwise keep running after the window is gone.
+            runTool("/usr/bin/pkill", ["-P", "\(p.processIdentifier)"], timeout: 3)
+            p.terminate()
+        }
     }
+
+    /// Edits that could not be written (the file changed on disk, or the save failed) would be lost by
+    /// closing or switching away. Returns true when there are none, or the author agrees to drop them.
+    func confirmDiscardingUnsavedEdits(toDo action: String) -> Bool {
+        editor.saveNow(notify: false)
+        guard editor.isDirty else { return true }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "\(currentFile?.lastPathComponent ?? "This file") has edits that are not saved"
+        alert.informativeText = editor.conflictPending
+            ? "The file changed on disk while you were editing it. If you \(action) now, your edits are lost."
+            : "The file could not be written. If you \(action) now, your edits are lost."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Discard Edits")
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    /// File types the file list hands to their default app with a single click. Anything else (a
+    /// .command script, an installer, an app shortcut that arrived with a downloaded project) is only
+    /// shown in the Finder, so that clicking a file can never run it.
+    static let externalViewExtensions: Set<String> = [
+        "pdf", "png", "jpg", "jpeg", "gif", "tif", "tiff", "bmp", "heic", "webp", "eps", "ps",
+    ]
+    /// Larger text files are not loaded into the editor, which would stall on them.
+    static let maxEditableBytes = 20_000_000
 
     // MARK: Opening
 
@@ -165,6 +200,7 @@ final class ProjectModel: ObservableObject {
         guard FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir) else { return }
         let folder = isDir.boolValue ? u : u.deletingLastPathComponent()
         if root?.path != folder.path {
+            guard confirmDiscardingUnsavedEdits(toDo: "open another project") else { return }
             editor.close()
             watcher?.stop()
             pdf.clear()
@@ -198,11 +234,23 @@ final class ProjectModel: ObservableObject {
         if u.path == currentFile?.path { return }
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir), !isDir.boolValue else { return }
-        guard Self.textExtensions.contains(u.pathExtension.lowercased()) else {
-            if allowExternal { NSWorkspace.shared.open(u) }
+        let ext = u.pathExtension.lowercased()
+        let size = ((try? FileManager.default.attributesOfItem(atPath: u.path))?[.size] as? NSNumber)?.intValue ?? 0
+        guard Self.textExtensions.contains(ext), size <= Self.maxEditableBytes else {
+            guard allowExternal else { return }
+            if Self.externalViewExtensions.contains(ext) {
+                NSWorkspace.shared.open(u)
+            } else {
+                NSWorkspace.shared.activateFileViewerSelecting([u])
+                status = "\(u.lastPathComponent) is not opened in the editor. It is selected in the Finder instead."
+            }
             return
         }
-        guard editor.load(u) else { NSSound.beep(); return }
+        if !editor.load(u) {
+            guard editor.isDirty, confirmDiscardingUnsavedEdits(toDo: "open another file"),
+                  editor.load(u, discardingUnsaved: true) else { NSSound.beep(); return }
+            if banner?.isConflict == true { banner = nil }
+        }
         currentFile = u
         refreshOutline()
         updateGutterMarks()
@@ -397,6 +445,7 @@ final class ProjectModel: ObservableObject {
         points = []
         pointStates = [:]
         sidebarTab = 0
+        declinedRC = nil
         editor.setChangeMarks(added: [], removedAt: [])
     }
 
@@ -505,7 +554,64 @@ final class ProjectModel: ObservableObject {
         return pdf.timeIntervalSince(sync) > 3
     }
 
-    func compile() {
+    /// The project's own latexmkrc files, which latexmk runs as Perl code on every build.
+    private static func projectRCFiles(in dir: URL) -> [URL] {
+        ["latexmkrc", ".latexmkrc"].map { dir.appendingPathComponent($0) }
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    /// A fingerprint of those files, so that trust given once lapses when one of them changes.
+    private static func rcFingerprint(_ files: [URL]) -> String {
+        var hasher = SHA256()
+        for f in files {
+            hasher.update(data: Data(f.lastPathComponent.utf8))
+            hasher.update(data: (try? Data(contentsOf: f)) ?? Data())
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Compiling a project that carries a latexmkrc runs that script with the author's own rights. The
+    /// author is asked once per project, and again if the script changes. `asked` is true when they
+    /// pressed Recompile themselves; automatic compiles do not repeat a question already declined.
+    private func latexmkrcIsTrusted(for main: URL, asked: Bool) -> Bool {
+        let dir = main.deletingLastPathComponent()
+        let files = Self.projectRCFiles(in: dir)
+        guard !files.isEmpty else { return true }
+        let fingerprint = Self.rcFingerprint(files)
+        var trusted = UserDefaults.standard.dictionary(forKey: "trustedLatexmkrc") as? [String: String] ?? [:]
+        if trusted[dir.path] == fingerprint { return true }
+        if !asked, declinedRC == dir.path + fingerprint {
+            status = "Not compiled: this project's latexmkrc is not trusted. Press Recompile to decide again."
+            return false
+        }
+        let name = files[0].lastPathComponent
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = trusted[dir.path] == nil
+            ? "This project has its own \(name)" : "This project's \(name) has changed"
+        alert.informativeText = "\(name) is a script that latexmk runs on your Mac every time the project is compiled, "
+            + "with access to all your files. Compile only if you trust where this project came from."
+        alert.addButton(withTitle: "Don’t Compile")
+        alert.addButton(withTitle: "Trust and Compile")
+        alert.addButton(withTitle: "Show \(name)")
+        switch alert.runModal() {
+        case .alertSecondButtonReturn:
+            trusted[dir.path] = fingerprint
+            UserDefaults.standard.set(trusted, forKey: "trustedLatexmkrc")
+            declinedRC = nil
+            return true
+        case .alertThirdButtonReturn:
+            openFile(files[0], allowExternal: false)
+            fallthrough
+        default:
+            declinedRC = dir.path + fingerprint
+            status = "Not compiled: this project's \(name) is not trusted."
+            debugLog("compile blocked: \(name) not trusted")
+            return false
+        }
+    }
+
+    func compile(asked: Bool = false) {
         compileWork?.cancel()
         editor.saveNow(notify: false)
         guard root != nil else { return }
@@ -514,6 +620,7 @@ final class ProjectModel: ObservableObject {
             return
         }
         if compiling { pendingCompile = true; return }
+        guard latexmkrcIsTrusted(for: main, asked: asked) else { return }
         guard let latexmk = TeX.find("latexmk") else {
             status = "latexmk not found. Install MacTeX to compile."
             return
@@ -549,6 +656,8 @@ final class ProjectModel: ObservableObject {
             status = "Compiling \(main.lastPathComponent)…"
             debugLog("compile start \(p.arguments!.joined(separator: " "))")
         } catch {
+            try? handle.close()
+            try? FileManager.default.removeItem(at: outFile)
             status = "Could not start latexmk: \(error.localizedDescription)"
         }
     }
@@ -557,7 +666,7 @@ final class ProjectModel: ObservableObject {
         guard let p = process, p.isRunning else { return }
         stoppedByUser = true
         pendingCompile = false
-        runTool("/usr/bin/pkill", ["-P", "\(p.processIdentifier)"])
+        runTool("/usr/bin/pkill", ["-P", "\(p.processIdentifier)"], timeout: 3)
         p.terminate()
     }
 
@@ -629,6 +738,8 @@ final class ProjectModel: ObservableObject {
 
     func cleanAuxiliaryFiles() {
         guard !compiling, let main = effectiveMain(), let latexmk = TeX.find("latexmk") else { return }
+        // latexmk -c reads the project's latexmkrc too.
+        guard latexmkrcIsTrusted(for: main, asked: true) else { return }
         DispatchQueue.global().async {
             runTool(latexmk, ["-c", main.lastPathComponent], cwd: main.deletingLastPathComponent(), env: TeX.environment)
             DispatchQueue.main.async { self.status = "Auxiliary files removed" }
@@ -649,7 +760,8 @@ final class ProjectModel: ObservableObject {
 
     func jump(to issue: Issue) {
         guard let f = issue.file else { return }
-        openFile(f)
+        // The path comes from the TeX log, which the document being compiled controls.
+        openFile(f, allowExternal: false)
         if let line = issue.line, currentFile?.path == f.path { editor.goTo(line: line) }
     }
 
@@ -858,7 +970,10 @@ final class ProjectModel: ObservableObject {
         guard !FileManager.default.fileExists(atPath: new.path) else { NSSound.beep(); return }
         let wasCurrent = currentFile?.path == old.path
         let wasMain = mainFile?.path == old.path
-        if wasCurrent { editor.close(); currentFile = nil }
+        if wasCurrent {
+            guard confirmDiscardingUnsavedEdits(toDo: "rename the file") else { return }
+            editor.close(); currentFile = nil
+        }
         do { try FileManager.default.moveItem(at: old, to: new) } catch { NSSound.beep(); return }
         if let root { tree = Self.buildTree(root.path) }
         if wasMain { setMain(normURL(new)) }
@@ -873,7 +988,10 @@ final class ProjectModel: ObservableObject {
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         if currentFile?.path == path { editor.close(); currentFile = nil; outline = [] }
-        try? FileManager.default.trashItem(at: url, resultingItemURL: nil)
+        do { try FileManager.default.trashItem(at: url, resultingItemURL: nil) } catch {
+            NSSound.beep()
+            status = "\(url.lastPathComponent) could not be moved to the Trash: \(error.localizedDescription)"
+        }
         if let root { tree = Self.buildTree(root.path) }
     }
 
