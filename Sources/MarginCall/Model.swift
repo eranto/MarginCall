@@ -85,11 +85,24 @@ final class ProjectModel: ObservableObject {
     var baselinesReady = false
     var createdOutside: Set<String> = []
     var rejectingChange = false
+    /// Whether pending changes are tinted in the editor. Turned off by dismissing the review banner or from the
+    /// Changes panel; the next outside edit turns it back on. The gutter bars and the Changes list stay either way.
+    @Published var tintChanges = true { didSet { if tintChanges != oldValue { updateChangeMarks() } } }
 
     // Bibliography (Citations.swift)
     var bibEntries: [(path: String, entry: BibEntry)] = []
     var bibSummaries: [String: String] = [:]
     var bibGeneration = 0
+
+    // Expanded reference drawer (References.swift)
+    @Published var reference: ReferenceDetail?
+
+    // Whether the PDF reflects the sources (Freshness.swift)
+    /// Why the PDF is out of date, or nil when it is in step with the sources.
+    @Published var pdfOutOfDate: String?
+    var lastBuild: (main: String, started: Date, ended: Date)?
+    var freshnessWork: DispatchWorkItem?
+    var freshnessGeneration = 0
 
     // Submission checks (Checks.swift)
     @Published var checks: [CheckResult] = []
@@ -103,6 +116,10 @@ final class ProjectModel: ObservableObject {
     var pointsGeneration = 0
     @Published var autoCompile: Bool = UserDefaults.standard.object(forKey: "autoCompile") as? Bool ?? false {
         didSet { UserDefaults.standard.set(autoCompile, forKey: "autoCompile") }
+    }
+    /// Rebuild when another program (Claude Code, git) changes a source file, even with "Compile Automatically" off.
+    @Published var compileOnOutsideEdit: Bool = UserDefaults.standard.object(forKey: "compileOnOutsideEdit") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(compileOnOutsideEdit, forKey: "compileOnOutsideEdit") }
     }
     @Published var engine: Engine = Engine(rawValue: UserDefaults.standard.string(forKey: "engine") ?? "") ?? .auto {
         didSet { UserDefaults.standard.set(engine.rawValue, forKey: "engine") }
@@ -135,13 +152,16 @@ final class ProjectModel: ObservableObject {
             if self.autoCompile { self.compileWhenQuiet() }
         }
         editor.completionSource = { [weak self] kind in self?.completions(kind) ?? [] }
-        editor.onDidWrite = { [weak self] path, text in self?.authorWrote(path: path, text: text) }
+        editor.onDidWrite = { [weak self] path, text in self?.authorWrote(path: path, text: text); self?.refreshFreshness() }
         editor.onSaveFailed = { [weak self] message in
             self?.status = message
             self?.showBanner(Banner(text: message + " Your edits are still in the editor."))
         }
         editor.citationInfo = { [weak self] key in self?.bibSummaries[key] }
+        editor.onExpandCitation = { [weak self] key in self?.expandCitation(key: key) }
+        pdf.view.onExpandReference = { [weak self] text in self?.expandPDFReference(text) }
         pdf.view.onComment = { [weak self] in self?.beginComment() }
+        pdf.view.noteDeletion = { [weak self] probe in self?.noteDeletion(for: probe) }
         pdf.view.onInverseSync = { [weak self] page, point in self?.syncToSource([(page: page, point: point)]) }
         pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self, self.root != nil else { return }
@@ -253,6 +273,7 @@ final class ProjectModel: ObservableObject {
         }
         currentFile = u
         refreshOutline()
+        refreshFreshness()
         updateGutterMarks()
         updateChangeMarks()
         DispatchQueue.main.async { self.editor.focus() }
@@ -285,6 +306,7 @@ final class ProjectModel: ObservableObject {
         pdf.clear()
         hasPDF = false
         refreshPDF()
+        refreshFreshness()
         if autoCompile { compile() }
     }
 
@@ -410,7 +432,7 @@ final class ProjectModel: ObservableObject {
                 externalSources.append(URL(fileURLWithPath: path))
             }
         }
-        if treeDirty { scheduleTreeReload() }
+        if treeDirty { scheduleTreeReload(); refreshFreshness() }
         if !externalSources.isEmpty {
             refreshNotes()
             if externalSources.contains(where: { $0.pathExtension.lowercased() == "bib" }) { refreshBibliography() }
@@ -429,7 +451,7 @@ final class ProjectModel: ObservableObject {
                 showBanner(Banner(text: "\(other.lastPathComponent) changed on disk",
                                   actionTitle: canShow ? "Show" : nil, actionPath: canShow ? other.path : nil))
             }
-            if autoCompile { scheduleCompile(after: 2.0) }
+            compileAfterOutsideEdit()
         }
     }
 
@@ -439,8 +461,12 @@ final class ProjectModel: ObservableObject {
         lastSeen = [:]
         baselinesReady = false
         createdOutside = []
+        tintChanges = true
         bibEntries = []
         bibSummaries = [:]
+        reference = nil
+        pdfOutOfDate = nil
+        lastBuild = nil
         checks = []
         points = []
         pointStates = [:]
@@ -467,7 +493,8 @@ final class ProjectModel: ObservableObject {
                 showBanner(Banner(text: "\(name) was updated on disk · \(n) line\(n == 1 ? "" : "s") changed"))
             }
             refreshOutline()
-            if autoCompile { scheduleCompile(after: 2.0) }
+            refreshFreshness()
+            compileAfterOutsideEdit()
         case .conflict:
             if banner?.isConflict != true {
                 debugLog("conflict")
@@ -482,7 +509,8 @@ final class ProjectModel: ObservableObject {
         if useDisk, let f = currentFile { noteOutsideChange(f.path) }
         banner = nil
         refreshOutline()
-        if autoCompile { scheduleCompile(after: 0.5) }
+        refreshFreshness()
+        if useDisk { compileAfterOutsideEdit(delay: 0.5) } else if autoCompile { scheduleCompile(after: 0.5) }
     }
 
     func showBanner(_ b: Banner) {
@@ -687,6 +715,9 @@ final class ProjectModel: ObservableObject {
         updateGutterMarks()
 
         let pdfUpdated = refreshPDF()
+        // The PDF now reflects the sources as they were when this build started, also when nothing needed rebuilding.
+        if code == 0 || pdfUpdated { lastBuild = (main.path, started, Date()) }
+        refreshFreshness()
         let elapsed = String(format: "%.1fs", Date().timeIntervalSince(started))
         let errors = errorCount
         if stoppedByUser {
@@ -731,6 +762,7 @@ final class ProjectModel: ObservableObject {
         let w = DispatchWorkItem { [weak self] in
             guard let self, !self.compiling else { return }
             if self.refreshPDF() { debugLog("pdf reloaded from foreign build pages=\(self.pdf.pageCount)") }
+            self.refreshFreshness()
         }
         pdfWork = w
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: w)
@@ -1040,6 +1072,26 @@ final class ProjectModel: ObservableObject {
         openClaudeCode(arguments: ClaudeSessions.list(for: root, limit: 1).isEmpty ? "" : "--continue")
     }
 
+    /// What a session started from the app is told about the editor: which file is open, and that "the paper"
+    /// means the files of this folder. Added to the session's system prompt, so it holds for resumed sessions too.
+    func claudeContext() -> String? {
+        guard let root else { return nil }
+        // A file name is the project's own data and ends up in the session's instructions: it stays on one line.
+        func relative(_ url: URL) -> String {
+            let path = url.path.hasPrefix(root.path + "/") ? String(url.path.dropFirst(root.path.count + 1)) : url.path
+            return String(String.UnicodeScalarView(path.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0) }).prefix(300))
+        }
+        var lines = ["This session was started from MarginCall, a LaTeX editor the author has open on this folder, next to the terminal."]
+        if let file = currentFile {
+            lines.append("The file open in the editor when the session started: \(relative(file))")
+        }
+        if let main = mainFile, main.path != currentFile?.path {
+            lines.append("The main document that MarginCall compiles: \(relative(main))")
+        }
+        lines.append("When the author refers to the paper, the manuscript, the text or \"this file\" without naming one, they mean the open file and the files it includes in this folder. Make the edit there, so that it appears in their editor: MarginCall reloads files that change on disk and lists each change for the author to accept or reject. Do not make the edit in a copy elsewhere instead, such as a sibling folder or an upstream source, even when a README says this folder was generated from it. If you think another file should change as well or instead, say so and ask before editing it.")
+        return lines.joined(separator: "\n")
+    }
+
     /// Opens Terminal in the project folder and starts Claude Code there, optionally resuming a session.
     func openClaudeCode(arguments: String = "", prompt: String? = nil) {
         guard let root else { return }
@@ -1051,14 +1103,18 @@ final class ProjectModel: ObservableObject {
         let command = (["claude"] + parts).joined(separator: " ")
         let script = FileManager.default.temporaryDirectory.appendingPathComponent("margincall-claude-\(UUID().uuidString.prefix(8)).command")
         let quoted = "'" + root.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        var body = "#!/bin/zsh\ncd \(quoted) || exit 1\nrm -f \"$0\"\nexec /bin/zsh -i -c '\(command)'\n"
-        if let prompt {
-            // The prompt travels in a file and an environment variable, so none of its characters meet the shell.
-            let promptFile = FileManager.default.temporaryDirectory.appendingPathComponent("margincall-prompt-\(UUID().uuidString.prefix(8)).txt")
-            guard (try? prompt.write(to: promptFile, atomically: true, encoding: .utf8)) != nil else { NSSound.beep(); return }
-            body = "#!/bin/zsh\ncd \(quoted) || exit 1\nrm -f \"$0\"\nexport MARGINCALL_PROMPT=\"$(cat '\(promptFile.path)')\"\nrm -f '\(promptFile.path)'\n"
-                + "exec /bin/zsh -i -c '\(command) \"$MARGINCALL_PROMPT\"'\n"
+        // The session is told which file is open, and the prompt (if any) is passed along. Both travel in a file
+        // and an environment variable, so none of their characters meet the shell.
+        var body = "#!/bin/zsh\ncd \(quoted) || exit 1\nrm -f \"$0\"\n"
+        var invocation = command
+        for (variable, text, flag) in [("MARGINCALL_CONTEXT", claudeContext(), "--append-system-prompt "), ("MARGINCALL_PROMPT", prompt, "")] {
+            guard let text else { continue }
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent("margincall-\(variable.lowercased())-\(UUID().uuidString.prefix(8)).txt")
+            guard (try? text.write(to: file, atomically: true, encoding: .utf8)) != nil else { NSSound.beep(); return }
+            body += "export \(variable)=\"$(cat '\(file.path)')\"\nrm -f '\(file.path)'\n"
+            invocation += " \(flag)\"$\(variable)\""
         }
+        body += "exec /bin/zsh -i -c '\(invocation)'\n"
         do {
             try body.write(to: script, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)

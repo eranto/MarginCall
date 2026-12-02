@@ -84,6 +84,7 @@ extension ProjectModel {
             }
         }
         lastSeen[path] = current
+        tintChanges = true              // a new outside edit is shown, even if the tint had been switched off
         recomputeChanges(for: path)
         return changes.filter { $0.path == path }.count
     }
@@ -103,10 +104,22 @@ extension ProjectModel {
     }
 
     /// Shows the pending changes of the open file in the editor: tinted lines and gutter bars.
+    /// The strip above the editor while outside changes are pending and tinted. Unlike the banner that announces
+    /// an edit and fades after a few seconds, it stays until the author dismisses it (which also clears the tint)
+    /// or deals with the changes, so an edit made while they were in another app is not missed.
+    var reviewReminder: Banner? {
+        guard tintChanges, !changes.isEmpty else { return nil }
+        let files = Set(changes.map { $0.path })
+        let name = files.count == 1 ? (files.first! as NSString).lastPathComponent : "\(files.count) files"
+        return Banner(text: "\(name) changed on disk · \(changes.count) change\(changes.count == 1 ? "" : "s") to review",
+                      actionTitle: "Review", opensChanges: true)
+    }
+
     func updateChangeMarks() {
         let mine = changes.filter { $0.path == editor.fileURL?.path }
         editor.setChangeMarks(added: mine.filter { !$0.hunk.newLines.isEmpty }.map { $0.hunk.newStart..<($0.hunk.newStart + $0.hunk.newLines.count) },
-                              removedAt: mine.filter { $0.hunk.newLines.isEmpty }.map { $0.hunk.newStart })
+                              removedAt: mine.filter { $0.hunk.newLines.isEmpty }.map { $0.hunk.newStart },
+                              tinted: tintChanges)
     }
 
     // MARK: Accepting and rejecting
@@ -246,6 +259,9 @@ struct ChangesPanel: View {
                 Button("Reject all") { model.rejectAllChanges() }.buttonStyle(GhostButtonStyle())
                     .help("Put every file back to how it was before the outside edits")
                 Spacer(minLength: 0)
+                Button { model.tintChanges.toggle() } label: { Image(systemName: "highlighter") }
+                    .buttonStyle(GhostButtonStyle(active: model.tintChanges))
+                    .help(model.tintChanges ? "Stop tinting changed lines in the editor (they stay listed here)" : "Tint changed lines in the editor")
             }
             .padding(.leading, 2).padding(.top, 6)
             ForEach(groups, id: \.path) { group in

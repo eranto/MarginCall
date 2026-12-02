@@ -11,6 +11,23 @@ enum CompletionKind { case citation, reference, environment, texFile, graphic }
 // MARK: - Text view
 
 final class LaTeXTextView: NSTextView {
+    /// Called with the character position of a plain click: one click, no modifier keys, nothing selected by it.
+    var onPlainClick: ((Int) -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        super.mouseDown(with: event)        // returns once the button is up, with the cursor placed
+        guard event.clickCount == 1, selectedRange().length == 0,
+              event.modifierFlags.intersection([.shift, .command, .option, .control]).isEmpty,
+              let lm = layoutManager, let tc = textContainer else { return }
+        var p = convert(event.locationInWindow, from: nil)
+        p.x -= textContainerOrigin.x
+        p.y -= textContainerOrigin.y
+        // Only a click on a character counts, not one in the empty space after a line.
+        let glyph = lm.glyphIndex(for: p, in: tc)
+        guard lm.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: tc).contains(p) else { return }
+        onPlainClick?(lm.characterIndexForGlyph(at: glyph))
+    }
+
     /// Extends the completion range back over a TeX token, including a leading backslash.
     override var rangeForUserCompletion: NSRange {
         let sel = selectedRange()
@@ -131,6 +148,8 @@ final class EditorController: NSObject, NSTextViewDelegate, NSTextStorageDelegat
     var onDidWrite: ((String, String) -> Void)?
     /// One-line reference for a citation key, shown as a tooltip over \cite keys.
     var citationInfo: ((String) -> String?)?
+    /// Called with a citation key when the author asks to expand the reference that was right-clicked.
+    var onExpandCitation: ((String) -> Void)?
     /// Called when the buffer starts or stops differing from the file on disk.
     var onUnsavedChanged: ((Bool) -> Void)?
     private var reportedUnsaved = false
@@ -208,6 +227,10 @@ final class EditorController: NSObject, NSTextViewDelegate, NSTextStorageDelegat
         textView.font = font
         textView.typingAttributes = baseAttributes
         textView.delegate = self
+        // A click on a citation key opens its reference; the cursor is placed as usual.
+        textView.onPlainClick = { [weak self] index in
+            if let key = self?.citationKey(at: index, keysOnly: true) { self?.onExpandCitation?(key) }
+        }
         storage.delegate = self
 
         scrollView.documentView = textView
@@ -447,10 +470,12 @@ final class EditorController: NSObject, NSTextViewDelegate, NSTextStorageDelegat
     // MARK: Changes awaiting review
 
     private var changeRanges: [Range<Int>] = []     // 0-based line indexes
+    var tintedLineCount: Int { changeRanges.reduce(0) { $0 + $1.count } }
 
     /// Marks the lines an outside edit added (tinted, with a bar in the gutter) and where it removed text.
-    func setChangeMarks(added: [Range<Int>], removedAt: [Int]) {
-        changeRanges = added
+    /// With `tinted` false only the gutter bars are drawn.
+    func setChangeMarks(added: [Range<Int>], removedAt: [Int], tinted: Bool = true) {
+        changeRanges = tinted ? added : []
         var lines = Set<Int>()
         for r in added { for l in r { lines.insert(l + 1) } }
         gutter.changedLines = lines
@@ -654,6 +679,44 @@ final class EditorController: NSObject, NSTextViewDelegate, NSTextStorageDelegat
     }
 
     // MARK: NSTextViewDelegate
+
+    /// The citation key at a character position: the key under it, or (unless `keysOnly`) the first key when the
+    /// position is on the \cite command itself.
+    func citationKey(at index: Int, keysOnly: Bool = false) -> String? {
+        let ns = textView.string as NSString
+        guard index >= 0, index <= ns.length else { return nil }
+        let line = ns.lineRange(for: NSRange(location: min(index, ns.length), length: 0))
+        var found: String?
+        Self.citeKeysRe.enumerateMatches(in: textView.string, range: line) { m, _, stop in
+            guard let m, index >= m.range.location, index <= NSMaxRange(m.range) else { return }
+            let keys = m.range(at: 1)
+            if keysOnly, index < keys.location || index >= NSMaxRange(keys) { return }
+            var start = keys.location
+            for part in ns.substring(with: keys).components(separatedBy: ",") {
+                let length = (part as NSString).length
+                let key = part.trimmingCharacters(in: .whitespaces)
+                if !key.isEmpty, found == nil || (index >= start && index <= start + length) { found = key }
+                if index >= start, index <= start + length { break }
+                start += length + 1
+            }
+            stop.pointee = true
+        }
+        return found
+    }
+
+    func textView(_ view: NSTextView, menu: NSMenu, for event: NSEvent, at charIndex: Int) -> NSMenu? {
+        guard let key = citationKey(at: charIndex) else { return menu }
+        let item = NSMenuItem(title: "Expand Reference “\(key)”", action: #selector(expandCitationFromMenu(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = key
+        menu.insertItem(item, at: 0)
+        menu.insertItem(.separator(), at: 1)
+        return menu
+    }
+
+    @objc private func expandCitationFromMenu(_ sender: NSMenuItem) {
+        if let key = sender.representedObject as? String { onExpandCitation?(key) }
+    }
 
     func textDidChange(_ notification: Notification) {
         gutter.needsDisplay = true
@@ -861,5 +924,8 @@ final class EditorController: NSObject, NSTextViewDelegate, NSTextStorageDelegat
                                       range: NSRange(location: m.range.location, length: end - m.range.location))
             }
         }
+        // The monospaced font has no Hebrew, Arabic, CJK and so on. Text storage substitutes a font that does
+        // before this runs, and the attributes set above undo that, leaving such text invisible: redo it.
+        storage.fixFontAttribute(in: range)
     }
 }

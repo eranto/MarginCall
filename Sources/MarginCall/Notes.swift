@@ -113,6 +113,21 @@ enum NoteScanner {
         return out
     }
 
+    private static let wrapperPrefixRe = try! NSRegularExpression(
+        pattern: #"\\(?:re)?newcommand\*?\s*\{?\\([A-Za-z]+)\}?\s*\[\d\](?:\[[^\]\n]*\])?\s*\{[^\n]*?\\todo\s*(?:\[[^\]\n]*\])?\s*\{([^#\n]*)#1"#)
+
+    /// What each wrapper macro prints in front of its note: "Eran: " for \todo{Eran: #1}.
+    static func wrapperPrefixes(in text: String) -> [String: String] {
+        let ns = text as NSString
+        var out: [String: String] = [:]
+        for m in wrapperPrefixRe.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+            let prefix = ns.substring(with: m.range(at: 2))
+            out[ns.substring(with: m.range(at: 1))] = markupRe.stringByReplacingMatches(
+                in: prefix, range: NSRange(location: 0, length: (prefix as NSString).length), withTemplate: " ")
+        }
+        return out
+    }
+
     static func scan(_ text: String, path: String, macros: [String]) -> [NoteItem] {
         let ns = text as NSString
         var out: [NoteItem] = []
@@ -196,7 +211,194 @@ enum NoteScanner {
     }
 }
 
+/// A piece of PDF text the reader pointed at, to be matched against the notes of the sources.
+struct NoteProbe {
+    /// The selected text, or the text of the whole page when nothing is selected.
+    let text: String
+    /// With nothing selected, the word under the pointer, or the nearest one.
+    let under: String?
+    /// What stands right before and right after that word on its line; empty at the end of a line. Beside a
+    /// margin note this can be the last word of the body's line.
+    var left = "", right = ""
+    /// The text a little to each side of the pointer and on the lines just above and below it.
+    var near: String? = nil
+    /// The document's text before that place. Only needed to tell apart notes with the same wording.
+    let before: () -> String
+}
+
+/// Finds the text of a source note in text read from the PDF.
+enum PDFNotes {
+    /// PDF text in the two forms notes are looked up in.
+    struct Text {
+        let squeezed: NSString
+        let words: String
+        init(_ s: String) { squeezed = PDFNotes.squeeze(s); words = PDFNotes.words(s) }
+    }
+
+    /// Letters and digits only, lower case: what line breaks, hyphenation and punctuation leave alone.
+    static func squeeze(_ s: String) -> NSString {
+        var out = String.UnicodeScalarView()
+        for u in s.decomposedStringWithCompatibilityMapping.lowercased().unicodeScalars where CharacterSet.alphanumerics.contains(u) { out.append(u) }
+        return String(out) as NSString
+    }
+
+    /// The words, lower case, each with a space on both sides.
+    static func words(_ s: String) -> String {
+        let folded = s.decomposedStringWithCompatibilityMapping.lowercased()
+        let tokens = folded.unicodeScalars.split(whereSeparator: { !CharacterSet.alphanumerics.contains($0) }).map { String(String.UnicodeScalarView($0)) }
+        return " " + tokens.joined(separator: " ") + " "
+    }
+
+    private static let piece = 5      // shortest run of characters that counts as part of a note
+    private static let gap = 240      // most text that may sit between two parts (a line of the body beside a margin note)
+    private static let shortNote = 8  // below this a note is looked up as whole words
+
+    /// How many times a note's text appears.
+    static func count(_ note: String, in text: Text) -> Int {
+        let key = squeeze(note)
+        guard key.length > 0 else { return 0 }
+        var n = 0
+        if key.length < shortNote {
+            let w = words(note)
+            var from = text.words.startIndex
+            while let r = text.words.range(of: w, range: from..<text.words.endIndex) {
+                n += 1
+                from = text.words.index(before: r.upperBound)
+            }
+            return n
+        }
+        var from = 0
+        while let r = find(key, in: text.squeezed, from: from) {
+            n += 1
+            from = NSMaxRange(r)
+        }
+        return n
+    }
+
+    /// Where the key appears, whole or cut into parts that follow each other closely. A margin note beside a
+    /// paragraph is read out of the PDF line by line, with the lines of the paragraph in between.
+    static func find(_ key: NSString, in text: NSString, from: Int = 0) -> NSRange? {
+        guard key.length > 0 else { return nil }
+        let seed = key.substring(to: min(piece, key.length))
+        var start = from
+        while start < text.length {
+            let r = text.range(of: seed, options: .literal, range: NSRange(location: start, length: text.length - start))
+            guard r.location != NSNotFound else { return nil }
+            if let end = cover(key, from: 0, in: text, at: r.location) { return NSRange(location: r.location, length: end - r.location) }
+            start = r.location + 1
+        }
+        return nil
+    }
+
+    /// Matches the key from `k` on against the text at `at`, then the rest of it a little further along.
+    private static func cover(_ key: NSString, from k: Int, in text: NSString, at: Int) -> Int? {
+        var n = 0
+        while k + n < key.length, at + n < text.length, key.character(at: k + n) == text.character(at: at + n) { n += 1 }
+        guard n >= min(piece, key.length - k) else { return nil }
+        let done = k + n, end = at + n
+        if done == key.length { return end }
+        let seed = key.substring(with: NSRange(location: done, length: min(piece, key.length - done)))
+        let limit = min(text.length, end + gap)
+        var start = end
+        while start < limit {
+            let r = text.range(of: seed, options: .literal, range: NSRange(location: start, length: limit - start))
+            guard r.location != NSNotFound else { return nil }
+            if let e = cover(key, from: done, in: text, at: r.location) { return e }
+            start = r.location + 1
+        }
+        return nil
+    }
+}
+
 extension ProjectModel {
+    /// The notes of the sources that a piece of PDF text shows. Comments in the source ("% TODO") are not in the PDF.
+    func notes(shownIn probe: NoteProbe) -> [NoteItem] {
+        let text = PDFNotes.Text(probe.text)
+        // Notes with the same wording form one group, in the order they stand in the sources.
+        var order: [String] = []
+        var groups: [String: [NoteItem]] = [:]
+        for note in notes where !note.isComment {
+            let key = PDFNotes.squeeze(note.text) as String
+            if key.isEmpty { continue }
+            if groups[key] == nil { order.append(key) }
+            groups[key, default: []].append(note)
+        }
+        let prefixes = effectiveMain().flatMap { currentText(of: $0.path) }.map { NoteScanner.wrapperPrefixes(in: $0) } ?? [:]
+        /// The note's text with what the PDF shows in front of it: its label ("Eran: …"), or what its macro prints.
+        func labelled(_ key: String) -> NSString {
+            guard let first = groups[key]?.first else { return key as NSString }
+            let front = first.group.hasPrefix("\\") ? prefixes[String(first.group.dropFirst())] ?? "" : first.group
+            return PDFNotes.squeeze(front + " " + first.text)
+        }
+        var before: PDFNotes.Text?
+        /// `count` notes of a group: when it holds more, the ones that come after those already seen earlier in the PDF.
+        func pick(_ key: String, _ count: Int) -> [NoteItem] {
+            let items = groups[key] ?? []
+            guard items.count > count else { return items }
+            if before == nil { before = PDFNotes.Text(probe.before()) }
+            let start = min(PDFNotes.count(items[0].text, in: before!), items.count - count)
+            return Array(items[start..<start + count])
+        }
+
+        if let under = probe.under {
+            // Nothing selected: the note the pointer is on. Its word under the pointer has to be part of the note
+            // together with the word before or after it, unless it ends its line; a word of the body that a note
+            // happens to hold as well ("the") fails that. Some more of the text around the pointer has to belong
+            // to the note too. PDFKit joins lines with a space as often as with a line break, so those surroundings
+            // are taken word by word.
+            let word = PDFNotes.squeeze(under) as String
+            guard !word.isEmpty else { return [] }
+            let left = PDFNotes.squeeze(probe.left) as String, right = PDFNotes.squeeze(probe.right) as String
+            let nearby = Set((probe.near ?? "").split(whereSeparator: \.isWhitespace).map { PDFNotes.squeeze(String($0)) as String }.filter { $0.utf16.count > 2 })
+            func score(_ key: String) -> (Int, Int) {
+                let whole = labelled(key)
+                return (nearby.filter { whole.range(of: $0).location != NSNotFound }.count, key.utf16.count)
+            }
+            let hits = order.filter { key in
+                let whole = labelled(key)
+                func holds(_ s: String) -> Bool { whole.range(of: s).location != NSNotFound }
+                guard holds(word), left.isEmpty || right.isEmpty || holds(left + word) || holds(word + right) else { return false }
+                // A note of one or two words cannot have more around the pointer than itself.
+                let needed = min(2, max(1, PDFNotes.words(String(whole)).split(separator: " ").count))
+                return score(key).0 >= needed && PDFNotes.count(groups[key]![0].text, in: text) > 0
+            }
+            guard let best = hits.max(by: { score($0) < score($1) }) else { return [] }
+            return pick(best, 1)
+        }
+        var found: [NoteItem] = []
+        for key in order {
+            let n = PDFNotes.count(groups[key]![0].text, in: text)
+            if n > 0 { found += pick(key, n) }
+        }
+        if !found.isEmpty { return found }
+        // Part of one note is selected.
+        guard text.squeezed.length >= 4 else { return [] }
+        let partly = order.filter { labelled($0).range(of: text.squeezed as String).location != NSNotFound }
+        return partly.count == 1 ? pick(partly[0], 1) : []
+    }
+
+    /// What the PDF's menu offers for the notes at a place: delete the one, or ask before deleting several.
+    func noteDeletion(for probe: NoteProbe) -> (title: String, run: () -> Void)? {
+        let found = notes(shownIn: probe)
+        guard let first = found.first else { return nil }
+        if found.count == 1 {
+            let shown = first.text.count > 34 ? String(first.text.prefix(32)) + "…" : first.text
+            return ("Delete Note “\(shown)”", { [weak self] in self?.removeNotes(found) })
+        }
+        return ("Delete \(found.count) Notes…", { [weak self] in self?.confirmRemove(found) })
+    }
+
+    private func confirmRemove(_ items: [NoteItem]) {
+        let alert = NSAlert()
+        alert.messageText = "Delete \(items.count) notes?"
+        var lines = items.prefix(8).map { "• " + ($0.text.count > 70 ? String($0.text.prefix(68)) + "…" : $0.text) }
+        if items.count > 8 { lines.append("and \(items.count - 8) more") }
+        alert.informativeText = lines.joined(separator: "\n") + "\n\nThe notes are deleted from the .tex files. The text around them is not changed."
+        alert.addButton(withTitle: "Delete")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn { removeNotes(items) }
+    }
+
     private func relativePath(_ path: String) -> String {
         guard let root, path.hasPrefix(root.path + "/") else { return (path as NSString).lastPathComponent }
         return String(path.dropFirst(root.path.count + 1))
@@ -287,7 +489,7 @@ extension ProjectModel {
             }
         }
         debugLog("notes removed=\(removed)")
-        status = "Removed \(removed) note\(removed == 1 ? "" : "s")"
+        status = "Removed \(removed) note\(removed == 1 ? "" : "s")" + (hasPDF && !autoCompile ? " · Recompile to update the PDF" : "")
         refreshNotes()
     }
 

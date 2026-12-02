@@ -330,7 +330,7 @@ struct EditorPane: View {
             }
             .padding(.horizontal, 10).frame(height: headerHeight)
 
-            if let banner = model.banner {
+            if let banner = model.banner ?? model.reviewReminder {
                 BannerView(model: model, banner: banner)
                     .padding(.horizontal, 12).padding(.bottom, 8)
             }
@@ -340,7 +340,11 @@ struct EditorPane: View {
             } else {
                 HostedView(view: model.editor.container)
             }
+            if let detail = model.reference, detail.origin == .source {
+                ReferenceDrawer(model: model, detail: detail).transition(.move(edge: .bottom))
+            }
         }
+        .clipped()
         .background(Theme.background)
     }
 }
@@ -366,7 +370,10 @@ struct BannerView: View {
                     Button(title) { model.openFile(URL(fileURLWithPath: path)); model.banner = nil }
                         .buttonStyle(GhostButtonStyle(active: true))
                 }
-                Button { model.banner = nil } label: { Image(systemName: "xmark") }.buttonStyle(GhostButtonStyle())
+                // Dismissing a review banner also clears the tint from the editor; the changes stay in the Changes tab.
+                Button { if banner.opensChanges { model.tintChanges = false }; model.banner = nil } label: { Image(systemName: "xmark") }
+                    .buttonStyle(GhostButtonStyle())
+                    .help(banner.opensChanges ? "Dismiss, and stop tinting the changed lines" : "Dismiss")
             }
         }
         .padding(.leading, 12).padding(.trailing, 6).padding(.vertical, 5)
@@ -437,7 +444,11 @@ struct PreviewPane: View {
                 Rectangle().fill(Theme.border).frame(height: 1)
                 LogPanel(model: model).frame(height: 240)
             }
+            if let detail = model.reference, detail.origin == .pdf {
+                ReferenceDrawer(model: model, detail: detail).transition(.move(edge: .bottom))
+            }
         }
+        .clipped()
         .background(Theme.canvas)
     }
 }
@@ -458,10 +469,11 @@ struct RecompileButton: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(model.compiling ? "Stop (⌘.)" : (model.autoCompile ? "Recompile (⌘T)" : "Recompile (⌘T)"))
+            .help(model.compiling ? "Stop (⌘.)" : (model.pdfOutOfDate.map { "\($0). Recompile (⌘T)" } ?? "The PDF is up to date. Recompile (⌘T)"))
             Rectangle().fill(Color.white.opacity(0.28)).frame(width: 1, height: 28)
             Menu {
                 Toggle("Compile Automatically", isOn: $model.autoCompile)
+                Toggle("Compile After Outside Edits", isOn: $model.compileOnOutsideEdit)
                 Picker("Engine", selection: $model.engine) {
                     ForEach(Engine.allCases) { Text($0.label).tag($0) }
                 }
@@ -476,6 +488,15 @@ struct RecompileButton: View {
         }
         .foregroundStyle(.white)
         .background(model.compiling ? Theme.secondary : Theme.accent, in: RoundedRectangle(cornerRadius: 6))
+        // A dot on the button's corner while the PDF is older than the source.
+        .overlay(alignment: .topLeading) {
+            if model.pdfOutOfDate != nil, !model.compiling {
+                Circle().fill(Theme.orange).frame(width: 9, height: 9)
+                    .overlay(Circle().stroke(Theme.background, lineWidth: 1.5))
+                    .offset(x: -3, y: -3)
+                    .help(model.pdfOutOfDate ?? "")
+            }
+        }
     }
 }
 

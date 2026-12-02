@@ -48,6 +48,58 @@ extension SyncPDFView {
     }
 }
 
+extension SyncPDFView {
+    /// What the reader pointed at when asking to delete notes: the selected text, or else the page around a spot.
+    /// The ways to read what was right-clicked, best first: the selection, when there is one, then the spot itself.
+    /// A selection left somewhere else in the document must not stand in the way of the note under the pointer.
+    func noteProbes(at viewPoint: NSPoint) -> [NoteProbe] {
+        var out: [NoteProbe] = []
+        if let sel = currentSelection, let s = sel.string, let page = sel.pages.first,
+           !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let top = sel.bounds(for: page).maxY
+            out.append(NoteProbe(text: s, under: nil, before: { [weak self] in self?.text(before: page, above: top + 1) ?? "" }))
+        }
+        if let page = page(for: viewPoint, nearest: false) { out += noteProbes(on: page, at: convert(viewPoint, to: page)) }
+        return out
+    }
+
+    /// One reading of a spot for each word the pointer may be meant for: the word under it, then the nearest ones
+    /// when it is between two words or two lines. A note's box is larger than its text.
+    func noteProbes(on page: PDFPage, at point: CGPoint) -> [NoteProbe] {
+        guard let text = page.string else { return [] }
+        // The lines around the pointer, read one at a time: read together they come back glued to each other.
+        let around = page.selection(for: CGRect(x: point.x - 45, y: point.y - 16, width: 90, height: 32))
+        let near = around?.selectionsByLine().compactMap { $0.string }.joined(separator: "\n")
+        var out: [NoteProbe] = []
+        var seen: [CGRect] = []
+        for (dx, dy) in [(0, 0), (0, -3), (0, 3), (0, -6), (0, 6), (-6, 0), (6, 0)] as [(CGFloat, CGFloat)] {
+            let p = CGPoint(x: point.x + dx, y: point.y + dy)
+            guard let word = page.selectionForWord(at: p), let under = word.string,
+                  under.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) }) else { continue }
+            let b = word.bounds(for: page)
+            guard b.insetBy(dx: -2, dy: -2).contains(p), !seen.contains(b) else { continue }
+            seen.append(b)
+            // What stands on the same line right before and after that word.
+            let left = page.selection(for: CGRect(x: b.minX - 41, y: b.midY - 1, width: 40, height: 2))?.string ?? ""
+            let right = page.selection(for: CGRect(x: b.maxX + 1, y: b.midY - 1, width: 40, height: 2))?.string ?? ""
+            // One line up, so that the line under the pointer is not part of what came before.
+            out.append(NoteProbe(text: text, under: under, left: left.split(whereSeparator: \.isWhitespace).last.map(String.init) ?? "",
+                                 right: right.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? "", near: near,
+                                 before: { [weak self] in self?.text(before: page, above: point.y + 12) ?? "" }))
+        }
+        return out
+    }
+
+    /// The document's text up to a height on a page: the earlier pages, and what lies above on this one.
+    private func text(before page: PDFPage, above y: CGFloat) -> String {
+        guard let doc = document else { return "" }
+        var out = (0..<doc.index(for: page)).compactMap { doc.page(at: $0)?.string }
+        let b = page.bounds(for: .mediaBox)
+        if y < b.maxY, let s = page.selection(for: CGRect(x: b.minX, y: y, width: b.width, height: b.maxY - y))?.string { out.append(s) }
+        return out.joined(separator: "\n")
+    }
+}
+
 extension ProjectModel {
     private static let tagKey = "commentTag"
     private static let styleKey = "commentStyles"

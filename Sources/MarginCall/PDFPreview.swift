@@ -56,9 +56,35 @@ final class SyncPDFView: PDFView {
     }
 
     var onComment: (() -> Void)?
+    /// Called with a reference list entry's text when the reader asks to expand the reference under the pointer.
+    var onExpandReference: ((String) -> Void)?
+
+    /// Asked which notes the pointed-at text shows. Answers with a menu title and what choosing it does.
+    var noteDeletion: ((NoteProbe) -> (title: String, run: () -> Void)?)?
+    private var offeredNoteDeletion: (() -> Void)?
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = super.menu(for: event) ?? NSMenu()
+        offeredNoteDeletion = nil
+        if let offer = noteProbes(at: convert(event.locationInWindow, from: nil)).lazy.compactMap({ self.noteDeletion?($0) }).first {
+            offeredNoteDeletion = offer.run
+            let delete = NSMenuItem(title: offer.title, action: #selector(deleteNotesFromMenu(_:)), keyEquivalent: "")
+            delete.target = self
+            menu.insertItem(delete, at: 0)
+        }
+        if let hit = reference(at: convert(event.locationInWindow, from: nil)) {
+            let expand = NSMenuItem(title: "Expand Reference", action: #selector(expandReferenceFromMenu(_:)), keyEquivalent: "")
+            expand.target = self
+            expand.representedObject = hit.text
+            menu.insertItem(expand, at: 0)
+            // What a click on the citation used to do: follow its link.
+            if let destination = hit.destination {
+                let follow = NSMenuItem(title: "Go to Reference List", action: #selector(followReferenceFromMenu(_:)), keyEquivalent: "")
+                follow.target = self
+                follow.representedObject = destination
+                menu.insertItem(follow, at: 1)
+            }
+        }
         // With nothing selected, the comment attaches to the spot that was right-clicked.
         if (currentSelection?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             lastClick = location(at: convert(event.locationInWindow, from: nil))
@@ -72,6 +98,22 @@ final class SyncPDFView: PDFView {
 
     @objc private func addCommentFromMenu(_ sender: Any?) { onComment?() }
 
+    @objc private func deleteNotesFromMenu(_ sender: Any?) {
+        offeredNoteDeletion?()
+        offeredNoteDeletion = nil
+    }
+
+    @objc private func expandReferenceFromMenu(_ sender: NSMenuItem) {
+        if let citation = sender.representedObject as? String { onExpandReference?(citation) }
+    }
+
+    @objc private func followReferenceFromMenu(_ sender: NSMenuItem) {
+        if let destination = sender.representedObject as? PDFDestination { go(to: destination) }
+    }
+
+    /// Where the document's reference list starts, worked out once per loaded document.
+    var referenceListCache: (document: PDFDocument, start: (page: Int, bounds: CGRect)?)?
+
     override func mouseDown(with event: NSEvent) {
         lastClick = location(at: convert(event.locationInWindow, from: nil))
         if event.clickCount == 2 || event.modifierFlags.contains(.command) {
@@ -82,6 +124,12 @@ final class SyncPDFView: PDFView {
                 onInverseSync?(doc.index(for: page) + 1, CGPoint(x: pp.x - b.minX, y: b.maxY - pp.y))
                 return
             }
+        }
+        // A plain click on a citation in the running text opens its reference instead of following the link.
+        if event.clickCount == 1, event.modifierFlags.intersection([.shift, .option, .control]).isEmpty,
+           let hit = reference(at: convert(event.locationInWindow, from: nil)), hit.isCitation {
+            onExpandReference?(hit.text)
+            return
         }
         super.mouseDown(with: event)
     }

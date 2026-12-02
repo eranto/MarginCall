@@ -83,6 +83,7 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate, NSMen
     @objc func showReviews(_ sender: Any?) { model.showSidebar = true; model.sidebarTab = 3 }
     @objc func exportLetter(_ sender: Any?) { model.exportLetter() }
     @objc func showChanges(_ sender: Any?) { model.showSidebar = true; model.sidebarTab = 2 }
+    @objc func toggleChangeTint(_ sender: Any?) { model.tintChanges.toggle() }
     @objc func acceptAllChanges(_ sender: Any?) { model.acceptAllChanges() }
     @objc func rejectAllChanges(_ sender: Any?) { model.rejectAllChanges() }
     @objc func toggleLog(_ sender: Any?) { model.showLog.toggle() }
@@ -113,6 +114,9 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate, NSMen
             return true
         case #selector(stopCompile(_:)):
             return model.compiling
+        case #selector(toggleChangeTint(_:)):
+            item.state = model.tintChanges ? .on : .off
+            return hasProject
         case #selector(acceptAllChanges(_:)), #selector(rejectAllChanges(_:)):
             return !model.changes.isEmpty
         case #selector(exportLetter(_:)):
@@ -139,7 +143,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if FileManager.default.fileExists(atPath: arg) { openProject(URL(fileURLWithPath: arg)) }
         }
         if controllers.isEmpty { newWindow(nil) }
-        NSApp.activate(ignoringOtherApps: true)
+        // A test run stays in the background, so that it does not take the keyboard from whoever is typing elsewhere.
+        let environment = ProcessInfo.processInfo.environment
+        let testRun = environment["MARGINCALL_BACKGROUND"] != nil || environment.keys.contains { $0.hasPrefix("MARGINCALL_SELFTEST") }
+        if !testRun { NSApp.activate(ignoringOtherApps: true) }
         // Self-test hook: MARGINCALL_SELFTEST_COMMENT="quote|note|inline or margin" comments on a PDF phrase without the dialog.
         if let v = ProcessInfo.processInfo.environment["MARGINCALL_SELFTEST_COMMENT"] {
             let parts = v.components(separatedBy: "|")
@@ -150,6 +157,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let anchor = m.pdf.view.commentAnchor() else { debugLog("comment selftest: no anchor"); return }
                 let style = parts[2] == "inline" ? NoteStyle.inlineNote : NoteStyle.margin
                 m.placeComment(parts[1], tag: "Eran", style: style, anchor: anchor)
+            }
+        }
+        // Self-test hook: MARGINCALL_SELFTEST_REFERENCE="key|phrase in the PDF" expands the key's BibTeX entry, then the
+        // reference behind each place the phrase appears in the PDF (a citation such as "[2]", or words of an entry).
+        if let v = ProcessInfo.processInfo.environment["MARGINCALL_SELFTEST_REFERENCE"] {
+            let parts = v.components(separatedBy: "|")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                guard parts.count == 2, let m = self?.controllers.first?.model else { return }
+                // The key the editor's right-click menu would offer, at each place the key is cited in the open file.
+                let source = m.editor.text as NSString
+                var from = 0
+                while from < source.length {
+                    let r = source.range(of: parts[0], range: NSRange(location: from, length: source.length - from))
+                    if r.location == NSNotFound { break }
+                    debugLog("reference menu key at \(r.location): \(m.editor.citationKey(at: r.location + 1) ?? "none") click=\(m.editor.citationKey(at: r.location + 1, keysOnly: true) ?? "none")")
+                    from = NSMaxRange(r)
+                }
+                m.expandCitation(key: parts[0])
+                debugLog("reference drawer origin=\(String(describing: m.reference?.origin)) scholar=\(m.reference?.scholarQuery ?? "-") doi=\(m.reference?.doi ?? "-")")
+                guard let doc = m.pdf.view.document else { debugLog("reference selftest: no PDF"); return }
+                let hits = doc.findString(parts[1], withOptions: [.caseInsensitive])
+                if hits.isEmpty { debugLog("reference selftest: phrase not found") }
+                for sel in hits {
+                    guard let page = sel.pages.first else { continue }
+                    let b = sel.bounds(for: page)
+                    let hit = m.pdf.view.reference(on: page, at: CGPoint(x: b.midX, y: b.midY))
+                    let text = hit?.text
+                    debugLog("reference at page \(doc.index(for: page) + 1) opensOnClick=\(hit?.isCitation ?? false) link=\(hit?.destination != nil): \(text ?? "none")")
+                    if let text { m.expandPDFReference(text) }
+                }
+            }
+        }
+        // Self-test hook: MARGINCALL_SELFTEST_PDFNOTE="phrase in the PDF" logs what a right-click offers at each place the
+        // phrase appears, with the phrase selected, and with its whole page selected; then deletes the first place's note.
+        if let phrase = ProcessInfo.processInfo.environment["MARGINCALL_SELFTEST_PDFNOTE"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                guard let m = self?.controllers.first?.model, let doc = m.pdf.view.document else { debugLog("pdf note selftest: no PDF"); return }
+                let hits = doc.findString(phrase, withOptions: [.caseInsensitive])
+                debugLog("pdf note selftest: notes=\(m.notes.count) places=\(hits.count)")
+                var first: (() -> Void)?
+                for sel in hits {
+                    guard let page = sel.pages.first else { continue }
+                    let b = sel.bounds(for: page)
+                    func shown(_ p: CGPoint) -> [NoteItem] {
+                        m.pdf.view.noteProbes(on: page, at: p).lazy.map { m.notes(shownIn: $0) }.first { !$0.isEmpty } ?? []
+                    }
+                    func place(_ items: [NoteItem]) -> String {
+                        items.isEmpty ? "none" : items.map { "\(($0.path as NSString).lastPathComponent):\($0.line)" }.joined(separator: " ")
+                    }
+                    let offer = m.pdf.view.noteProbes(on: page, at: CGPoint(x: b.midX, y: b.midY)).lazy.compactMap { m.noteDeletion(for: $0) }.first
+                    debugLog("pdf note at page \(doc.index(for: page) + 1): \(offer?.title ?? "nothing offered") \(place(shown(CGPoint(x: b.midX, y: b.midY))))")
+                    if first == nil { first = offer?.run }
+                    // Less tidy places a right-click lands on: the ends of the phrase, and the gaps above and below its line.
+                    let spots = [("left end", CGPoint(x: b.minX + 1, y: b.midY)), ("right end", CGPoint(x: b.maxX - 1, y: b.midY)),
+                                 ("below", CGPoint(x: b.midX, y: b.minY - 2)), ("above", CGPoint(x: b.midX, y: b.maxY + 2))]
+                    debugLog("pdf note around it: \(spots.map { $0.0 + "=" + place(shown($0.1)) }.joined(separator: " "))")
+                }
+                if let sel = hits.first, let page = sel.pages.first {
+                    m.pdf.view.setCurrentSelection(sel, animate: false)
+                    debugLog("pdf note, phrase selected: \(m.pdf.view.noteProbes(at: .zero).first.flatMap { m.noteDeletion(for: $0) }?.title ?? "nothing offered")")
+                    m.pdf.view.setCurrentSelection(page.selection(for: page.bounds(for: .mediaBox)), animate: false)
+                    debugLog("pdf note, page selected: \(m.pdf.view.noteProbes(at: .zero).first.flatMap { m.noteDeletion(for: $0) }?.title ?? "nothing offered")")
+                    m.pdf.view.clearSelection()
+                }
+                first?()
             }
         }
         // Self-test hook: MARGINCALL_SELFTEST_NOTES=<group> lists the notes, then removes that group's first note.
@@ -179,6 +251,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 try? lines.joined(separator: "\n").write(to: file, atomically: true, encoding: .utf8)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
                     for c in m.changes { debugLog("change \(c.line) -\(c.hunk.oldLines) +\(c.hunk.newLines)") }
+                    debugLog("review strip: \(m.reviewReminder?.text ?? "none")")
+                    m.tintChanges = false
+                    debugLog("review strip after dismissing: \(m.reviewReminder?.text ?? "none")")
+                    debugLog("tint off: tinted lines=\(m.editor.tintedLineCount) gutter bars=\(m.editor.gutter.changedLines.count)")
+                    m.tintChanges = true
+                    debugLog("tint on: tinted lines=\(m.editor.tintedLineCount) gutter bars=\(m.editor.gutter.changedLines.count)")
                     if let first = m.changes.first { m.accept(first) }
                     if let last = m.changes.last { m.reject(last) }
                     debugLog("after accept+reject left=\(m.changes.count) containsAdded=\(m.editor.text.contains("Added outside.")) disk=\(readTextFile(file)?.text == m.editor.text)")
@@ -187,7 +265,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     m.editor.saveNow()
                     debugLog("after own edit left=\(m.changes.count)")
                     m.acceptAllChanges()
-                    debugLog("after accept all left=\(m.changes.count)")
+                    debugLog("after accept all left=\(m.changes.count) review strip: \(m.reviewReminder?.text ?? "none")")
                     m.addReviews(from: (try? String(contentsOfFile: reportFile, encoding: .utf8)) ?? "", replacing: true)
                     m.compile()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 14) {
@@ -214,7 +292,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let m = self?.controllers.first?.model else { return }
                 if let root = m.root {
                     let found = ClaudeSessions.list(for: root)
+                    debugLog("claude context: \(m.claudeContext()?.replacingOccurrences(of: "\n", with: " ⏎ ") ?? "-")")
                     debugLog("claude sessions=\(found.count) first=\(found.first.map { $0.id.prefix(8) + " | " + $0.title } ?? "-")")
+                }
+                // Text the editor's font cannot draw (Hebrew, Arabic, CJK) must have been given a font that can.
+                if let lm = m.editor.textView.layoutManager, let tc = m.editor.textView.textContainer {
+                    lm.ensureLayout(for: tc)
+                    let nonASCII = m.editor.text.unicodeScalars.filter { !$0.isASCII }.count
+                    let missing = (0..<lm.numberOfGlyphs).filter { lm.cgGlyph(at: $0) == 0 }.count
+                    debugLog("editor non-ASCII characters=\(nonASCII) without a glyph=\(missing)")
                 }
                 m.editor.goTo(line: line)
                 m.syncToPDF()
@@ -407,6 +493,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ])
         _ = add("Review", [
             item("Show Outside Changes", #selector(ProjectWindowController.showChanges(_:)), "r", [.command, .shift]),
+            item("Highlight Changes in Editor", #selector(ProjectWindowController.toggleChangeTint(_:))),
             item("Accept All Changes", #selector(ProjectWindowController.acceptAllChanges(_:))),
             item("Reject All Changes…", #selector(ProjectWindowController.rejectAllChanges(_:))),
             sep(),
