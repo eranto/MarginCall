@@ -245,7 +245,6 @@ extension ProjectModel {
         let found = issues
         let bib = bibEntries
         let isCompiling = compiling
-        let pendingChanges = changes.count
         checksRunning = true
         DispatchQueue.global(qos: .userInitiated).async {
             var out: [CheckResult] = []
@@ -262,9 +261,6 @@ extension ProjectModel {
             if isCompiling { add(.warn, "A build is still running", "Run the checks again when it finishes.") }
             if let e = errors.first {
                 add(.fail, "\(errors.count) compile error\(errors.count == 1 ? "" : "s")", e.message, file: e.file?.path, line: e.line)
-            }
-            if pendingChanges > 0 {
-                add(.warn, "\(pendingChanges) outside change\(pendingChanges == 1 ? "" : "s") not reviewed yet", "Accept or reject them in the Changes panel.")
             }
             var pageTexts: [String] = []
             var document: PDFDocument?

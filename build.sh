@@ -1,6 +1,10 @@
 #!/bin/bash
 # Builds MarginCall.app. Usage: ./build.sh            -> ./MarginCall.app
 #                            ./build.sh --install  -> also copies it to /Applications
+# Environment:
+#   MARGINCALL_BUILD_DIR   where intermediate products go (default ~/Library/Caches/MarginCall-build)
+#   MARGINCALL_UNIVERSAL=1 build for Apple silicon and Intel in one binary (needs full Xcode)
+#   MARGINCALL_VERSION     version written into the app, e.g. 1.2.0 (default: the one in Resources/Info.plist)
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -20,13 +24,19 @@ if [ -z "${SDKROOT:-}" ] && [ -d "$DEV/SDKs" ] \
     fi
 fi
 
-swift build -c release --build-path "$BUILD"
+ARCHS=()
+if [ "${MARGINCALL_UNIVERSAL:-}" = "1" ]; then ARCHS=(--arch arm64 --arch x86_64); fi
+swift build -c release --build-path "$BUILD" ${ARCHS[@]+"${ARCHS[@]}"}
+BIN="$(swift build -c release --build-path "$BUILD" ${ARCHS[@]+"${ARCHS[@]}"} --show-bin-path)"
 
 APP="$BUILD/MarginCall.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BUILD/release/MarginCall" "$APP/Contents/MacOS/MarginCall"
+cp "$BIN/MarginCall" "$APP/Contents/MacOS/MarginCall"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
+if [ -n "${MARGINCALL_VERSION:-}" ]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $MARGINCALL_VERSION" "$APP/Contents/Info.plist"
+fi
 
 if [ ! -f Resources/AppIcon.icns ]; then
     swift scripts/make-icon.swift "$BUILD/AppIcon.iconset"

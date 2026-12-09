@@ -1,0 +1,43 @@
+name: Release
+
+# Pushing a tag such as v1.1.0 builds a universal MarginCall.app and publishes it as a GitHub release.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build MarginCall.app
+        run: |
+          MARGINCALL_BUILD_DIR="$RUNNER_TEMP/build" MARGINCALL_UNIVERSAL=1 \
+            MARGINCALL_VERSION="${GITHUB_REF_NAME#v}" ./build.sh
+          codesign --verify --deep --strict MarginCall.app
+      - name: Package
+        run: |
+          ditto -c -k --keepParent MarginCall.app MarginCall.zip
+          shasum -a 256 MarginCall.zip > MarginCall.zip.sha256
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<'EOF'
+          ## Install
+
+              curl -fsSL https://raw.githubusercontent.com/eranto/MarginCall/main/install.sh | bash
+
+          The script downloads `MarginCall.zip` from this release, checks it against `MarginCall.zip.sha256`
+          and puts the app in /Applications. Requires macOS 13 or later, Apple silicon or Intel, and MacTeX
+          to compile documents.
+
+          The app is signed ad hoc, not notarized by Apple. If you download the zip in a browser instead,
+          macOS will refuse to open it at first: allow it under System Settings > Privacy & Security >
+          Open Anyway.
+          EOF
+          gh release create "$GITHUB_REF_NAME" MarginCall.zip MarginCall.zip.sha256 \
+            --title "MarginCall ${GITHUB_REF_NAME#v}" --notes-file notes.md --generate-notes

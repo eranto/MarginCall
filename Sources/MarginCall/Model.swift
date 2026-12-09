@@ -23,7 +23,6 @@ struct Banner: Equatable {
     var actionTitle: String?
     var actionPath: String?
     var isConflict = false
-    var opensChanges = false     // the action shows the Changes panel instead of a file
 }
 
 enum Engine: String, CaseIterable, Identifiable {
@@ -75,19 +74,13 @@ final class ProjectModel: ObservableObject {
     @Published var showSidebar = true
     @Published var banner: Banner?
     @Published var notes: [NoteItem] = []
-    @Published var sidebarTab = 0   // 0 files, 1 notes, 2 changes awaiting review, 3 referee reports
+    @Published var sidebarTab = 0   // 0 files, 1 notes, 3 referee reports (2 was the review of outside edits)
     var notesGeneration = 0
 
-    // Outside edits awaiting review (Changes.swift)
-    @Published var changes: [ChangeHunk] = []
-    var baselines: [String: String] = [:]       // path → text as the author last accepted it
-    var lastSeen: [String: String] = [:]        // path → text as last read from or written to disk
-    var baselinesReady = false
-    var createdOutside: Set<String> = []
-    var rejectingChange = false
-    /// Whether pending changes are tinted in the editor. Turned off by dismissing the review banner or from the
-    /// Changes panel; the next outside edit turns it back on. The gutter bars and the Changes list stay either way.
-    @Published var tintChanges = true { didSet { if tintChanges != oldValue { updateChangeMarks() } } }
+    // Telling the app's own writes from outside edits
+    /// path → fingerprint of each source file as the app last read or wrote it. A file event that leaves the
+    /// fingerprint as it was (the app's own write, a touch, a sync client rewriting attributes) is not an outside edit.
+    var seenFiles: [String: Int] = [:]
 
     // Bibliography (Citations.swift)
     var bibEntries: [(path: String, entry: BibEntry)] = []
@@ -236,7 +229,7 @@ final class ProjectModel: ObservableObject {
             mainFile = savedMain() ?? detectMain(preferring: isDir.boolValue ? nil : u)
             watcher = FileWatcher(url: folder) { [weak self] paths in self?.handleEvents(paths) }
             Recents.add(folder)
-            snapshotBaselines()
+            snapshotSeenFiles()
             refreshBibliography()
             loadCheckSettings()
             loadReviewPoints()
@@ -275,7 +268,6 @@ final class ProjectModel: ObservableObject {
         refreshOutline()
         refreshFreshness()
         updateGutterMarks()
-        updateChangeMarks()
         DispatchQueue.main.async { self.editor.focus() }
     }
 
@@ -426,9 +418,11 @@ final class ProjectModel: ObservableObject {
             }
             if path == editor.fileURL?.path { currentTouched = true }
             else if Self.sourceExtensions.contains(ext) {
-                // The app's own writes (rejecting a change, adding a citation) are not outside edits.
-                if Self.trackedExtensions.contains(ext), let seen = lastSeen[path],
-                   readTextFile(URL(fileURLWithPath: path))?.text == seen { continue }
+                // The app's own writes (adding a citation, removing a note) are not outside edits, and neither
+                // is an event that leaves the file as it was.
+                let now = Self.fingerprint(of: path)
+                if now == seenFiles[path] { continue }
+                seenFiles[path] = now
                 externalSources.append(URL(fileURLWithPath: path))
             }
         }
@@ -438,30 +432,18 @@ final class ProjectModel: ObservableObject {
             if externalSources.contains(where: { $0.pathExtension.lowercased() == "bib" }) { refreshBibliography() }
         }
         if currentTouched { currentFileMayHaveChanged() }
-        var pending = 0
-        for u in externalSources { pending += noteOutsideChange(u.path) }
         if let other = externalSources.last {
-            debugLog("external change \(other.lastPathComponent) hunks=\(pending)")
+            debugLog("external change \(other.lastPathComponent)")
             let canShow = Self.textExtensions.contains(other.pathExtension.lowercased())
                 && FileManager.default.fileExists(atPath: other.path)
-            if pending > 0 {
-                showBanner(Banner(text: "\(other.lastPathComponent) changed on disk · \(pending) change\(pending == 1 ? "" : "s") to review",
-                                  actionTitle: "Review", opensChanges: true))
-            } else {
-                showBanner(Banner(text: "\(other.lastPathComponent) changed on disk",
-                                  actionTitle: canShow ? "Show" : nil, actionPath: canShow ? other.path : nil))
-            }
+            showBanner(Banner(text: "\(other.lastPathComponent) changed on disk",
+                              actionTitle: canShow ? "Show" : nil, actionPath: canShow ? other.path : nil))
             compileAfterOutsideEdit()
         }
     }
 
     private func resetProjectState() {
-        changes = []
-        baselines = [:]
-        lastSeen = [:]
-        baselinesReady = false
-        createdOutside = []
-        tintChanges = true
+        seenFiles = [:]
         bibEntries = []
         bibSummaries = [:]
         reference = nil
@@ -472,7 +454,46 @@ final class ProjectModel: ObservableObject {
         pointStates = [:]
         sidebarTab = 0
         declinedRC = nil
-        editor.setChangeMarks(added: [], removedAt: [])
+    }
+
+    /// What a source file holds, cheaply: a hash of the text for text sources, size and date for figures.
+    /// Nil when the file is not there.
+    static func fingerprint(of path: String) -> Int? {
+        let ext = (path as NSString).pathExtension.lowercased()
+        if textExtensions.contains(ext) {
+            return readTextFile(URL(fileURLWithPath: path))?.text.hashValue
+        }
+        guard let a = try? FileManager.default.attributesOfItem(atPath: path) else { return nil }
+        var h = Hasher()
+        h.combine((a[.size] as? NSNumber)?.int64Value)
+        h.combine((a[.modificationDate] as? Date)?.timeIntervalSince1970)
+        return h.finalize()
+    }
+
+    /// Remembers every source file as it is when the project opens. Later file events are compared against this.
+    private func snapshotSeenFiles() {
+        guard let root else { return }
+        let files = allFiles(withExtensions: Self.sourceExtensions).prefix(2000)
+        DispatchQueue.global(qos: .utility).async {
+            let prints = files.map { ($0, Self.fingerprint(of: $0)) }
+            DispatchQueue.main.async {
+                guard self.root?.path == root.path else { return }
+                for (path, print) in prints where self.seenFiles[path] == nil { self.seenFiles[path] = print }
+                debugLog("snapshot files=\(prints.count)")
+            }
+        }
+    }
+
+    /// The author saved a file through the editor, or the app rewrote one itself: not an outside edit.
+    func authorWrote(path: String, text: String) { seenFiles[path] = text.hashValue }
+
+    /// The app itself rewrites a file that is not open in the editor (adding a citation, removing a note).
+    func writeOwn(_ text: String, to path: String) -> Bool {
+        let url = URL(fileURLWithPath: path)
+        let enc = readTextFile(url)?.encoding ?? .utf8
+        guard (try? writeTextFile(text, to: url, encoding: enc)) != nil else { return false }
+        authorWrote(path: path, text: text)
+        return true
     }
 
     /// Pulls in an outside edit of the open file (Claude Code, git, another editor).
@@ -485,13 +506,8 @@ final class ProjectModel: ObservableObject {
             let name = currentFile?.lastPathComponent ?? "File"
             refreshNotes()
             if currentFile?.pathExtension.lowercased() == "bib" { refreshBibliography() }
-            let pending = currentFile.map { noteOutsideChange($0.path) } ?? 0
-            if pending > 0 {
-                showBanner(Banner(text: "\(name) was updated on disk · \(pending) change\(pending == 1 ? "" : "s") to review",
-                                  actionTitle: "Review", opensChanges: true))
-            } else {
-                showBanner(Banner(text: "\(name) was updated on disk · \(n) line\(n == 1 ? "" : "s") changed"))
-            }
+            // Outside edits are taken as they come. The merge is one step on the editor's undo stack.
+            showBanner(Banner(text: "\(name) was updated on disk · \(n) line\(n == 1 ? "" : "s") changed · ⌘Z to undo"))
             refreshOutline()
             refreshFreshness()
             compileAfterOutsideEdit()
@@ -506,7 +522,6 @@ final class ProjectModel: ObservableObject {
 
     func resolveConflict(useDisk: Bool) {
         editor.resolveConflict(useDisk: useDisk)
-        if useDisk, let f = currentFile { noteOutsideChange(f.path) }
         banner = nil
         refreshOutline()
         refreshFreshness()
@@ -1007,6 +1022,8 @@ final class ProjectModel: ObservableObject {
             editor.close(); currentFile = nil
         }
         do { try FileManager.default.moveItem(at: old, to: new) } catch { NSSound.beep(); return }
+        seenFiles[normPath(new.path)] = seenFiles[path]
+        seenFiles[path] = nil
         if let root { tree = Self.buildTree(root.path) }
         if wasMain { setMain(normURL(new)) }
         if wasCurrent { openFile(new) }
@@ -1020,7 +1037,10 @@ final class ProjectModel: ObservableObject {
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         if currentFile?.path == path { editor.close(); currentFile = nil; outline = [] }
-        do { try FileManager.default.trashItem(at: url, resultingItemURL: nil) } catch {
+        do {
+            try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+            seenFiles[path] = nil
+        } catch {
             NSSound.beep()
             status = "\(url.lastPathComponent) could not be moved to the Trash: \(error.localizedDescription)"
         }

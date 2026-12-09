@@ -15,6 +15,9 @@ MarginCall: a native macOS LaTeX editor (file list, editor, live PDF) built as a
 - Always build through `build.sh`, not a bare `swift build`. The script keeps build products out of Google Drive (`~/Library/Caches/MarginCall-build`, override with `MARGINCALL_BUILD_DIR`) and, when only the command line tools are installed, pins `SDKROOT` to the newest `MacOSX26.*` SDK because the macOS 27 SDK needs the SwiftUIMacros plugin that ships only with full Xcode.
 - A quick compile check without touching `MarginCall.app`: `swift build -c release --build-path ~/Library/Caches/MarginCall-build` (set `SDKROOT` the same way if it fails on `@State`).
 - `MarginCall.app` in the repo root is build output, replaced on every build.
+- `MARGINCALL_UNIVERSAL=1 ./build.sh` builds arm64 and x86_64 in one binary (needs full Xcode); `MARGINCALL_VERSION=1.2.0` stamps the bundle's version. The script finds the binary with `swift build --show-bin-path`, because a universal build puts it elsewhere.
+- `install.sh` is what the README's one-line install runs (piped into bash, so it must not rely on `$0`, `BASH_SOURCE` or the current folder): it downloads `MarginCall.zip` from the latest GitHub release and checks its SHA-256 and signature, or builds from source when there is no release (`--source`, `--release` force one path; `MARGINCALL_APP_DIR` changes the destination). Test it with `MARGINCALL_APP_DIR` pointing at a scratch folder, never against `/Applications`.
+- `.github/workflows/ci.yml` builds a universal app on every push and pull request. `release.yml` runs when a `v*` tag is pushed: it builds, zips with `ditto`, and publishes `MarginCall.zip` plus `MarginCall.zip.sha256`. `install.sh` depends on those two asset names. Releases are ad hoc signed, not notarized (there is no Developer ID); the tag, minus its `v`, becomes the app version.
 - There is no test target and no linter. Verification is done with the self-test hooks below.
 
 ### Self-test hooks (the only automated checks)
@@ -26,16 +29,16 @@ Environment variables read in `AppDelegate.applicationDidFinishLaunching` (`main
 
 | Variable | Exercises |
 | --- | --- |
-| `MARGINCALL_DEBUG_LOG=<file>` | Enables `debugLog()` tracing (compile start/done, reloads, changes, baselines) |
+| `MARGINCALL_DEBUG_LOG=<file>` | Enables `debugLog()` tracing (compile start/done, reloads, outside changes) |
 | `MARGINCALL_BACKGROUND=1` | Starts without coming to the front. Any `MARGINCALL_SELFTEST…` variable implies it. Set it on every test launch: a window that takes focus receives whatever the author is typing |
 | `MARGINCALL_SELFTEST=<line>` | SyncTeX source→PDF from that line, then PDF→source; lists Claude sessions; counts editor characters left without a glyph (must be 0) |
 | `MARGINCALL_SELFTEST_COMMENT="quote\|note\|inline or margin"` | Places a PDF comment on the quoted phrase |
 | `MARGINCALL_SELFTEST_REFERENCE="key\|phrase in the PDF"` | Expands the key's BibTeX entry, then the reference behind each place the phrase appears in the PDF (a citation such as `[2]`, or words of a reference list entry) |
 | `MARGINCALL_SELFTEST_PDFNOTE="phrase in the PDF"` | Logs which note a right-click would offer to delete at each place the phrase appears (with its source line), then at the two ends of the phrase and just above and below its line, then with the phrase selected and with its whole page selected, then deletes the first place's note. Writes to the test project |
 | `MARGINCALL_SELFTEST_NOTES=<group>` | Lists notes, removes the first note of that group |
-| `MARGINCALL_SELFTEST_REVIEW=<reports file>` (+ `MARGINCALL_SELFTEST_DOI`) | Simulated outside edit, accept/reject, review import, compile, submission checks, letter export, citation lookup. The open file needs `OUTSIDE-EDIT` and `OUTSIDE-REMOVE` marker lines. This one writes to the test project |
+| `MARGINCALL_SELFTEST_REVIEW=<reports file>` (+ `MARGINCALL_SELFTEST_DOI`) | Types, then makes an outside edit with the cursor below it, then types again: logs that the edit was merged without asking, that the cursor kept its place, and that the three are separate undo steps; then that the autosave after an undo is not taken for an outside edit, that a conflict asks and "Use disk version" is undoable, and that touching another source file is not announced while editing it is. Every line of that part should end in `true`, review import, compile, submission checks, letter export, citation lookup. The open file needs `OUTSIDE-EDIT` and `OUTSIDE-REMOVE` marker lines. This one writes to the test project |
 
-The hooks run on fixed timers after launch (the first step at 3 to 4 s; the review hook needs about 25 s, longer with a DOI lookup), act on the first window only, and can be combined in one launch. The app never quits by itself: run it in the background, wait, read the trace, then kill the process. A hook that finds nothing to work on (no PDF yet, phrase not found) logs that or stays silent, so an empty trace means the run failed, not that it passed.
+The hooks run on fixed timers after launch (the first step at 3 to 4 s; the review hook needs about 30 s, longer with a DOI lookup), act on the first window only, and can be combined in one launch. The app never quits by itself: run it in the background, wait, read the trace, then kill the process. A hook that finds nothing to work on (no PDF yet, phrase not found) logs that or stays silent, so an empty trace means the run failed, not that it passed.
 
 When adding a feature that is hard to check by hand, extend these hooks rather than inventing a new mechanism.
 
@@ -47,17 +50,16 @@ One window per project: `AppDelegate` holds `ProjectWindowController`s, each own
 
 | File | Model extension for | Pure logic it leans on |
 | --- | --- | --- |
-| `Changes.swift` | reviewing outside edits | `LineDiff.swift` |
 | `Freshness.swift` | whether the PDF is older than its sources (the dot on Recompile), rebuild after outside edits | `PDFFreshness` |
 | `Citations.swift` | Add Citation, `.bib` appends | `CitationLookup`, `BibTeX.swift` |
 | `References.swift` | Expand Reference drawer (click or right-click a citation in the source or the PDF; `SyncPDFView.mouseDown` and `LaTeXTextView.mouseDown` intercept the click); keys resolve against `.bib` files, then `\bibitem` lists in `.tex` files and the main file's `.bbl` | `PDFReference`, `BibTeX.swift` |
 | `Checks.swift` | submission checks | `PDFChecks`, `SourceChecks` |
-| `Referee.swift` | reviewer points, response letter | `ReviewText.swift` |
+| `Referee.swift` | reviewer points, response letter | `ReviewText.swift`, `LineDiff.swift` |
 | `Notes.swift`, `Comments.swift` | todo notes list, PDF comments → `\todo`, Delete Note from the PDF's menu (`SyncPDFView.noteProbes` reads the text, `notes(shownIn:)` matches it to source notes) | `NoteScanner`, `NoteStyle`, `PDFNotes` |
 
 Because Swift extensions cannot add stored properties, each feature's state is declared in the `ProjectModel` class body in `Model.swift`, grouped under a comment naming the feature file. New project-scoped state must also be cleared in `resetProjectState()`.
 
-The editor and PDF controllers know nothing about the model; they talk back through closures wired in `ProjectModel.init` (`onSaved`, `onDidWrite`, `completionSource`, `citationInfo`, `onInverseSync`, `onComment`, `noteDeletion`).
+The editor and PDF controllers know nothing about the model; they talk back through closures wired in `ProjectModel.init` (`onSaved`, `onDidWrite`, `onSaveFailed`, `completionSource`, `citationInfo`, `onExpandCitation`, `onInverseSync`, `onComment`, `onExpandReference`, `noteDeletion`).
 
 ### Disk is the shared state with outside tools
 
@@ -65,7 +67,10 @@ The central design problem is that Claude Code, git and `latexmk` change files u
 
 - **Detection:** `FileWatcher` (FSEvents) → `ProjectModel.handleEvents`, plus a 2 s poll and an app-activation check for the open file. Auxiliary extensions (`auxExtensions`) and dotfiles are ignored.
 - **Open file:** `EditorController.checkDisk()` returns `.reloaded` (merged in place, undoable, lines flashed) or `.conflict` (unsaved keystrokes exist, so a banner asks). The editor autosaves 1.5 s after typing stops, and at least every 20 s during unbroken typing.
-- **Whose edit was it:** two dictionaries keyed by path. `lastSeen` is the text last read from or written to disk; `baselines` is the text the author last accepted. Pending changes are `LineDiff.hunks(baselines → lastSeen)`. Every write the app itself makes must go through `authorWrote(path:text:)` (the editor does this via `onDidWrite`; for files not open in the editor use `writeOwn(_:to:)`), otherwise the app's own write shows up as an outside edit to review. When the author types in a file with pending changes, `LineDiff.rebase` carries their edit into the baseline. While changes are pending and tinted, `reviewReminder` keeps a strip above the editor (the announcing banner itself fades after 8 s). The green tint over pending lines is switched by `tintChanges` (off from the review banner's cross, the Changes tab or the Review menu; `noteOutsideChange` turns it back on); the gutter bars and the Changes list do not depend on it.
+- **Outside edits are accepted as they come.** There is no review queue (it was removed on 2026-12-09 at the author's request; do not bring back an accept/reject step). For the open file the merge is one step on the editor's undo stack, and Cmd-Z is the way back; undoing makes the buffer differ from disk, so the autosave then writes the author's version. Edits to files that are not open are only announced.
+- **Undo steps for edits made between events.** `NSUndoManager` groups by event and closes a group only when the application fetches its next event. An edit registered from the file watcher, a timer or a finished helper tool therefore leaves its group open, and the author's next keystroke joins it. `EditorController.endUndoStep()` posts an empty application-defined event so the manager closes the group itself; `applyExternal` and `insert` call it. Do not close groups by hand with `endUndoGrouping()`: the next registration then throws and the app aborts.
+- **Whose edit was it:** `seenFiles` maps each source file to a fingerprint (`ProjectModel.fingerprint(of:)`: a hash of the text, or size and date for figures), taken for the whole project at open and updated on every event. `handleEvents` skips an event that leaves the fingerprint as it was, which covers the app's own writes, a `touch`, and a sync client rewriting attributes. Every write the app itself makes must go through `authorWrote(path:text:)` (the editor does this via `onDidWrite`; for files not open in the editor use `writeOwn(_:to:)`, both in `Model.swift`), otherwise the app announces its own write as an outside edit and rebuilds for it. Renaming and trashing from the file list move or clear the entry for the same reason.
+- **Banners** (`model.banner`, `showBanner`) announce a merged outside edit, a changed file that is not open, a conflict (unsaved keystrokes when the file changed: the one case that still asks), and a failed save. They float over the top of the editor as an overlay and fade after 8 s, except a conflict; do not put them back in the layout where they push the source down.
 - **Builds:** `compile()` runs `latexmk -synctex=1 -interaction=nonstopmode -file-line-error` in the main file's directory, in place. `compileWhenQuiet()` first checks `TeX.foreignBuildRunning` (pgrep + lsof on cwd) and waits if another `latexmk` is running there. A PDF that changes while the app is not compiling is treated as a foreign build and reloaded. `TeX.environment` sets `max_print_line=1000` so log lines stay unwrapped, which `LogParser` depends on.
 
 ### Launching Claude Code

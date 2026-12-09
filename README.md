@@ -5,23 +5,42 @@ your local MacTeX (`latexmk`), so your paper never leaves the machine. The one n
 Citation, which sends only what you type into its box to doi.org, Crossref or arXiv. The Google Scholar and DOI
 buttons of the reference drawer open your browser; the app itself sends nothing.
 
-## Run
+## Install
 
-    open MarginCall.app                       # or double-click
-    open -a MarginCall.app path/to/paper      # a folder or a .tex file
-    ./build.sh                             # rebuild after changing the Swift sources
-    ./build.sh --install                   # rebuild and copy to /Applications
+    curl -fsSL https://raw.githubusercontent.com/eranto/MarginCall/main/install.sh | bash
 
-Requires Xcode command line tools to build and MacTeX to compile documents.
+This puts MarginCall in /Applications. It downloads the latest release (Apple silicon and Intel in one app)
+and checks it against the published checksum; when there is no release to download it builds the app from
+source instead, which needs the Xcode command line tools (`xcode-select --install`). Requires macOS 13 or
+later, and MacTeX to compile documents.
+
+- `... | bash -s -- --source` always builds from source; `--release` never does.
+- `MARGINCALL_APP_DIR=~/Applications` installs somewhere else.
+- To update, run the same command again. To uninstall, drag MarginCall out of /Applications.
+- The app is signed ad hoc, not notarized by Apple. Installed through the script it opens normally. If you
+  download `MarginCall.zip` from the Releases page in a browser instead, macOS refuses to open it the first
+  time: allow it under System Settings > Privacy & Security > Open Anyway.
+
+## Build from a checkout
+
+    git clone https://github.com/eranto/MarginCall.git && cd MarginCall
+    ./build.sh                             # builds ./MarginCall.app
+    ./build.sh --install                   # builds and copies it to /Applications
+    open -a MarginCall path/to/paper       # a folder or a .tex file
+
+Intermediate build products go to `~/Library/Caches/MarginCall-build`, not into the checkout.
 
 ## Working with Claude Code
 
 - The project folder is watched (FSEvents plus a 2 s poll as a fallback). When any tool edits the
   open file, the editor merges the change in place, flashes the changed lines, and recompiles (switch "Compile After Outside Edits" off to stop that).
-  The merge is undoable with Cmd-Z.
-- When another file changes, a banner offers to show it, and the PDF is rebuilt, unless "Compile After Outside Edits" is off.
+  The merge is accepted as it comes: nothing asks you to approve it, and a short note says how many lines changed.
+  It is one step on the undo stack, so Cmd-Z takes the whole outside edit back (and the next autosave writes
+  your version to disk again).
+- When another file changes, a short note offers to show it, and the PDF is rebuilt, unless "Compile After Outside
+  Edits" is off. Edits to files that are not open are not undoable from MarginCall; use git or ask the tool that made them.
 - If the file changes on disk while you have unsaved keystrokes (the editor autosaves after a 1.5 s pause in typing,
-  so this window is small), a banner asks which version to keep. Nothing is overwritten silently.
+  so this window is small), a banner over the top of the editor asks which version to keep. Nothing is overwritten silently.
 - Saves replace the file in one step, so a crash or a full disk cannot leave a half-written paper. If a
   save fails, a banner says why and the edits stay in the editor; closing the window, quitting or
   switching files asks before dropping edits that could not be saved.
@@ -31,18 +50,6 @@ Requires Xcode command line tools to build and MacTeX to compile documents.
   The session is told which file is open in the editor, and to make edits to "the paper" in this folder's files
   (so they show up in the editor) instead of in a copy elsewhere.
 - Builds happen in place, so `main.log` and `main.pdf` are where Claude Code expects them.
-
-## Reviewing outside edits
-
-Every change another program makes to a source file (`.tex`, `.bib`, `.sty`, `.cls`, …) while the project is
-open is kept for review. The Changes tab in the sidebar lists each one with the old and new lines; accept it,
-reject it (the old text goes back, undoable for the open file), or jump to it in the source or the PDF. In the
-editor, changed lines are tinted with a bar in the gutter, and a red tick marks where lines were removed.
-While changes are pending, a strip above the editor says so and stays until you deal with them or close it.
-The green tint can be switched off without accepting anything: close that strip with its cross, use
-the highlighter button in the Changes tab, or Review > Highlight Changes in Editor. The gutter bars and the
-list stay, and the next outside edit switches the tint back on. Your own typing is never listed. Changes made while MarginCall was closed are not tracked, and pending
-changes are forgotten when the window closes.
 
 ## Citations
 
@@ -137,7 +144,6 @@ whenever the paper or an answer changes. Points are stored in `.margincall/revie
     Sources/MarginCall/   main.swift (app, menus), Model.swift (project, build, watching),
                        Editor.swift, PDFPreview.swift, Views.swift, LogParser.swift,
                        Theme.swift (colours, button styles), FileWatcher.swift, Support.swift,
-                       Changes.swift + LineDiff.swift (reviewing outside edits),
                        Citations.swift + BibTeX.swift (lookup, .bib parsing),
                        References.swift (reference drawer, reading citations out of the PDF),
                        Notes.swift (notes list, deleting notes from the list or the PDF),
@@ -145,10 +151,12 @@ whenever the paper or an answer changes. Points are stored in `.margincall/revie
                        ClaudeSessions.swift (earlier Claude Code sessions of the folder),
                        Checks.swift (submission checks),
                        Freshness.swift (is the PDF older than the source),
-                       Referee.swift + ReviewText.swift (reviewer responses)
+                       Referee.swift + ReviewText.swift + LineDiff.swift (reviewer responses)
     Resources/         Info.plist, AppIcon.icns
     scripts/           make-icon.swift
     build.sh           builds MarginCall.app (intermediate products go to ~/Library/Caches/MarginCall-build)
+    install.sh         installs from GitHub: the latest release, or a build from source
+    .github/workflows/ ci.yml builds every push; release.yml publishes MarginCall.zip when a v* tag is pushed
 
 ## License
 

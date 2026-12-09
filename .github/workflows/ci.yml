@@ -1,0 +1,24 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the shell scripts
+        run: bash -n build.sh && bash -n install.sh
+      - name: Build MarginCall.app
+        run: MARGINCALL_BUILD_DIR="$RUNNER_TEMP/build" MARGINCALL_UNIVERSAL=1 ./build.sh
+      - name: Check the bundle
+        run: |
+          codesign --verify --deep --strict MarginCall.app
+          lipo -archs MarginCall.app/Contents/MacOS/MarginCall
+          plutil -lint MarginCall.app/Contents/Info.plist

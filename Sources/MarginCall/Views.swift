@@ -138,11 +138,6 @@ struct SidebarView: View {
                     Button(model.notes.isEmpty ? "Notes" : "Notes  \(model.notes.count)") { model.sidebarTab = 1 }
                         .buttonStyle(GhostButtonStyle(active: model.sidebarTab == 1))
                         .help("Every todo note in the project (⇧⌘T)")
-                    if !model.changes.isEmpty || model.sidebarTab == 2 {
-                        Button("Changes  \(model.changes.count)") { model.sidebarTab = 2 }
-                            .buttonStyle(GhostButtonStyle(active: model.sidebarTab == 2))
-                            .help("Edits made outside the editor, waiting for you to accept or reject them")
-                    }
                     if !model.points.isEmpty || model.sidebarTab == 3 {
                         let open = model.points.filter { $0.status == "open" }.count
                         Button(open == 0 ? "Reviews" : "Reviews  \(open)") { model.sidebarTab = 3 }
@@ -157,11 +152,6 @@ struct SidebarView: View {
             if model.sidebarTab == 1 {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 1) { NotesPanel(model: model) }
-                        .padding(.horizontal, 6).padding(.bottom, 12)
-                }
-            } else if model.sidebarTab == 2 {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 1) { ChangesPanel(model: model) }
                         .padding(.horizontal, 6).padding(.bottom, 12)
                 }
             } else if model.sidebarTab == 3 {
@@ -330,16 +320,24 @@ struct EditorPane: View {
             }
             .padding(.horizontal, 10).frame(height: headerHeight)
 
-            if let banner = model.banner ?? model.reviewReminder {
-                BannerView(model: model, banner: banner)
-                    .padding(.horizontal, 12).padding(.bottom, 8)
+            Group {
+                if model.currentFile == nil {
+                    Text("Pick a file on the left").font(Theme.font(13)).foregroundStyle(Theme.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    HostedView(view: model.editor.container)
+                }
             }
-            if model.currentFile == nil {
-                Text("Pick a file on the left").font(Theme.font(13)).foregroundStyle(Theme.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                HostedView(view: model.editor.container)
+            // Banners float over the top of the editor rather than pushing the text down.
+            .overlay(alignment: .top) {
+                if let banner = model.banner {
+                    BannerView(model: model, banner: banner)
+                        .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+                        .padding(.horizontal, 12).padding(.top, 4)
+                        .transition(.opacity)
+                }
             }
+            .animation(.easeOut(duration: 0.15), value: model.banner)
             if let detail = model.reference, detail.origin == .source {
                 ReferenceDrawer(model: model, detail: detail).transition(.move(edge: .bottom))
             }
@@ -363,17 +361,13 @@ struct BannerView: View {
                 Button("Use disk version") { model.resolveConflict(useDisk: true) }.buttonStyle(GhostButtonStyle(active: true))
                 Button("Keep mine") { model.resolveConflict(useDisk: false) }.buttonStyle(GhostButtonStyle(active: true))
             } else {
-                if let title = banner.actionTitle, banner.opensChanges {
-                    Button(title) { model.showSidebar = true; model.sidebarTab = 2; model.banner = nil }
-                        .buttonStyle(GhostButtonStyle(active: true))
-                } else if let title = banner.actionTitle, let path = banner.actionPath {
+                if let title = banner.actionTitle, let path = banner.actionPath {
                     Button(title) { model.openFile(URL(fileURLWithPath: path)); model.banner = nil }
                         .buttonStyle(GhostButtonStyle(active: true))
                 }
-                // Dismissing a review banner also clears the tint from the editor; the changes stay in the Changes tab.
-                Button { if banner.opensChanges { model.tintChanges = false }; model.banner = nil } label: { Image(systemName: "xmark") }
+                Button { model.banner = nil } label: { Image(systemName: "xmark") }
                     .buttonStyle(GhostButtonStyle())
-                    .help(banner.opensChanges ? "Dismiss, and stop tinting the changed lines" : "Dismiss")
+                    .help("Dismiss")
             }
         }
         .padding(.leading, 12).padding(.trailing, 6).padding(.vertical, 5)

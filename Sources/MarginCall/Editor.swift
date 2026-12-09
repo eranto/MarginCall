@@ -49,9 +49,6 @@ final class LaTeXTextView: NSTextView {
 final class GutterView: NSView {
     weak var controller: EditorController?
     var marks: [Int: Issue.Severity] = [:] { didSet { needsDisplay = true } }
-    /// Lines (1-based) that an outside edit added or rewrote, and lines before which it deleted text.
-    var changedLines: Set<Int> = [] { didSet { needsDisplay = true } }
-    var removalLines: Set<Int> = [] { didSet { needsDisplay = true } }
     static let width: CGFloat = 50
 
     override var isFlipped: Bool { true }
@@ -90,14 +87,6 @@ final class GutterView: NSView {
                 markColor.withAlphaComponent(0.28).setFill()
                 NSBezierPath(roundedRect: NSRect(x: 8, y: y, width: bounds.width - 10, height: rect.height), xRadius: 4, yRadius: 4).fill()
                 color = Theme.nsText
-            }
-            if changedLines.contains(lineNo) {
-                Theme.nsAddedBar.setFill()
-                NSRect(x: 2, y: y, width: 3, height: rect.height).fill()
-            }
-            if removalLines.contains(lineNo) {
-                Theme.nsRed.setFill()
-                NSRect(x: 2, y: y - 1, width: 9, height: 2).fill()
             }
             let s = NSAttributedString(string: "\(lineNo)", attributes: [.font: font, .foregroundColor: color])
             let size = s.size()
@@ -372,6 +361,8 @@ final class EditorController: NSObject, NSTextViewDelegate, NSTextStorageDelegat
     func checkDisk() -> DiskResult {
         guard let url = fileURL else { return .none }
         if conflictPending { return .conflict }
+        // Text being composed (a dead key, an input method) would be broken by a merge: the poll comes back.
+        if textView.hasMarkedText() { return .none }
         guard let (text, _) = readTextFile(url) else { return .none }
         lastMtime = mtime(url)
         if text == diskText { return .none }
@@ -424,14 +415,19 @@ final class EditorController: NSObject, NSTextViewDelegate, NSTextStorageDelegat
         let newRange = NSRange(location: p, length: new.count - p - s)
         let replacement = (newText as NSString).substring(with: newRange)
 
+        // The merge is its own undo step, so that one Cmd-Z takes back the outside edit and nothing else.
+        textView.breakUndoCoalescing()
         busy = true
         if textView.shouldChangeText(in: oldRange, replacementString: replacement) {
             textView.textStorage?.replaceCharacters(in: oldRange, with: replacement)
             textView.didChangeText()
+            textView.undoManager?.setActionName("Outside Edit")
         } else {
             textView.string = newText
         }
         busy = false
+        textView.breakUndoCoalescing()
+        endUndoStep()
         diskText = newText
         setUnsaved(false)
         saveTimer?.invalidate()
@@ -467,53 +463,19 @@ final class EditorController: NSObject, NSTextViewDelegate, NSTextStorageDelegat
         return changed
     }
 
-    // MARK: Changes awaiting review
-
-    private var changeRanges: [Range<Int>] = []     // 0-based line indexes
-    var tintedLineCount: Int { changeRanges.reduce(0) { $0 + $1.count } }
-
-    /// Marks the lines an outside edit added (tinted, with a bar in the gutter) and where it removed text.
-    /// With `tinted` false only the gutter bars are drawn.
-    func setChangeMarks(added: [Range<Int>], removedAt: [Int], tinted: Bool = true) {
-        changeRanges = tinted ? added : []
-        var lines = Set<Int>()
-        for r in added { for l in r { lines.insert(l + 1) } }
-        gutter.changedLines = lines
-        gutter.removalLines = Set(removedAt.map { $0 + 1 })
-        applyChangeMarks()
+    /// Closes the undo step of an edit made between events (from the file watcher, a timer, a finished helper tool).
+    /// The undo manager groups by event and closes a group only when the application fetches its next event, so
+    /// without one the author's next keystroke would land in the same step as that edit. Closing the group by
+    /// hand throws on the next registration; an empty event of our own makes the manager close it itself.
+    private func endUndoStep() {
+        guard let event = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0,
+                                             windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0) else { return }
+        NSApp.postEvent(event, atStart: false)
     }
 
-    private func applyChangeMarks() {
+    private func clearFlash() {
         guard let lm = textView.layoutManager else { return }
-        let total = (textView.string as NSString).length
-        lm.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: total))
-        let starts = lineStarts
-        for r in changeRanges where r.lowerBound < starts.count && !r.isEmpty {
-            let from = starts[r.lowerBound]
-            let to = r.upperBound < starts.count ? starts[r.upperBound] : total
-            if to > from { lm.addTemporaryAttribute(.backgroundColor, value: Theme.nsAdded, forCharacterRange: NSRange(location: from, length: to - from)) }
-        }
-    }
-
-    /// Replaces the whole buffer as one undoable edit, touching only the part that differs.
-    func replaceBuffer(with newText: String) {
-        let old = Array(textView.string.utf16)
-        let new = Array(newText.utf16)
-        if old == new { return }
-        let minLen = min(old.count, new.count)
-        var p = 0
-        while p < minLen, old[p] == new[p] { p += 1 }
-        if p > 0, UTF16.isLeadSurrogate(old[p - 1]) { p -= 1 }
-        var s = 0
-        while s < minLen - p, old[old.count - 1 - s] == new[new.count - 1 - s] { s += 1 }
-        if s > 0, UTF16.isTrailSurrogate(new[new.count - s]) { s -= 1 }
-        let oldRange = NSRange(location: p, length: old.count - p - s)
-        let replacement = (newText as NSString).substring(with: NSRange(location: p, length: new.count - p - s))
-        busy = true
-        textView.insertText(replacement, replacementRange: oldRange)
-        busy = false
-        setUnsaved(true)
-        gutter.needsDisplay = true
+        lm.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: (textView.string as NSString).length))
     }
 
     /// Puts a citation at the cursor: the bare key inside an open \cite{…}, otherwise a whole \cite{key}.
@@ -580,7 +542,7 @@ final class EditorController: NSObject, NSTextViewDelegate, NSTextStorageDelegat
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
             guard let self, self.flashGeneration == generation else { return }
-            self.applyChangeMarks()
+            self.clearFlash()
         }
     }
 
@@ -621,6 +583,7 @@ final class EditorController: NSObject, NSTextViewDelegate, NSTextStorageDelegat
     func insert(_ s: String, at offset: Int) {
         let location = max(0, min(offset, (textView.string as NSString).length))
         textView.insertText(s, replacementRange: NSRange(location: location, length: 0))
+        endUndoStep()
         let inserted = NSRange(location: location, length: (s as NSString).length)
         textView.setSelectedRange(NSRange(location: NSMaxRange(inserted), length: 0))
         textView.scrollRangeToVisible(inserted)
@@ -629,7 +592,7 @@ final class EditorController: NSObject, NSTextViewDelegate, NSTextStorageDelegat
         let generation = flashGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
             guard let self, self.flashGeneration == generation else { return }
-            self.applyChangeMarks()
+            self.clearFlash()
         }
     }
 
@@ -745,6 +708,7 @@ final class EditorController: NSObject, NSTextViewDelegate, NSTextStorageDelegat
                 tv.insertText(s + closer, replacementRange: range)
                 tv.setSelectedRange(NSRange(location: range.location + 1, length: 0))
                 busy = false
+                setUnsaved(true)
                 scheduleSave()
                 return false
             }

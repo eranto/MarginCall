@@ -82,10 +82,6 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate, NSMen
     @objc func importReviews(_ sender: Any?) { model.importReviews() }
     @objc func showReviews(_ sender: Any?) { model.showSidebar = true; model.sidebarTab = 3 }
     @objc func exportLetter(_ sender: Any?) { model.exportLetter() }
-    @objc func showChanges(_ sender: Any?) { model.showSidebar = true; model.sidebarTab = 2 }
-    @objc func toggleChangeTint(_ sender: Any?) { model.tintChanges.toggle() }
-    @objc func acceptAllChanges(_ sender: Any?) { model.acceptAllChanges() }
-    @objc func rejectAllChanges(_ sender: Any?) { model.rejectAllChanges() }
     @objc func toggleLog(_ sender: Any?) { model.showLog.toggle() }
     @objc func newFile(_ sender: Any?) { model.newFile() }
     @objc func openClaude(_ sender: Any?) { model.openClaudeCode() }
@@ -114,11 +110,6 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate, NSMen
             return true
         case #selector(stopCompile(_:)):
             return model.compiling
-        case #selector(toggleChangeTint(_:)):
-            item.state = model.tintChanges ? .on : .off
-            return hasProject
-        case #selector(acceptAllChanges(_:)), #selector(rejectAllChanges(_:)):
-            return !model.changes.isEmpty
         case #selector(exportLetter(_:)):
             return !model.points.isEmpty
         case #selector(toggleComment(_:)), #selector(makeBold(_:)), #selector(makeItalic(_:)), #selector(completeWord(_:)):
@@ -235,37 +226,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
-        // Self-test hook: MARGINCALL_SELFTEST_REVIEW=<file with referee reports> exercises change review, review import,
+        // Self-test hook: MARGINCALL_SELFTEST_REVIEW=<file with referee reports> exercises an outside edit and its undo, review import,
         // the submission checks and (with MARGINCALL_SELFTEST_DOI) a citation lookup, logging what happens.
         if let reportFile = ProcessInfo.processInfo.environment["MARGINCALL_SELFTEST_REVIEW"] {
             let doi = ProcessInfo.processInfo.environment["MARGINCALL_SELFTEST_DOI"]
             // A window nobody is looking at gets napped, and its timers with it: keep the test awake.
             selfTestActivity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "self-test")
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                guard let m = self?.controllers.first?.model, let file = m.currentFile, let text = readTextFile(file)?.text else { return }
+                guard let m = self?.controllers.first?.model, let file = m.currentFile, readTextFile(file) != nil else { return }
+                let undo = m.editor.textView.undoManager
+                func disk() -> String? { readTextFile(file)?.text }
+                // The author types and saves, and leaves the cursor in the last line.
+                m.editor.insert("% typed by the author\n", at: 0)
+                m.editor.saveNow()
+                let typed = m.editor.text
+                let anchor = (typed as NSString).range(of: "\\end{document}")
+                if anchor.location != NSNotFound { m.editor.textView.setSelectedRange(NSRange(location: anchor.location + 5, length: 0)) }
                 // An outside edit: one line rewritten, one paragraph added, one line removed.
-                var lines = text.components(separatedBy: "\n")
+                var lines = typed.components(separatedBy: "\n")
                 if let i = lines.firstIndex(where: { $0.contains("OUTSIDE-EDIT") }) { lines[i] = lines[i].replacingOccurrences(of: "OUTSIDE-EDIT", with: "rewritten outside") }
                 if let i = lines.firstIndex(where: { $0.contains("OUTSIDE-REMOVE") }) { lines.remove(at: i) }
                 if let i = lines.firstIndex(where: { $0.contains("\\end{document}") }) { lines.insert(contentsOf: ["Added outside.", ""], at: i) }
                 try? lines.joined(separator: "\n").write(to: file, atomically: true, encoding: .utf8)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
-                    for c in m.changes { debugLog("change \(c.line) -\(c.hunk.oldLines) +\(c.hunk.newLines)") }
-                    debugLog("review strip: \(m.reviewReminder?.text ?? "none")")
-                    m.tintChanges = false
-                    debugLog("review strip after dismissing: \(m.reviewReminder?.text ?? "none")")
-                    debugLog("tint off: tinted lines=\(m.editor.tintedLineCount) gutter bars=\(m.editor.gutter.changedLines.count)")
-                    m.tintChanges = true
-                    debugLog("tint on: tinted lines=\(m.editor.tintedLineCount) gutter bars=\(m.editor.gutter.changedLines.count)")
-                    if let first = m.changes.first { m.accept(first) }
-                    if let last = m.changes.last { m.reject(last) }
-                    debugLog("after accept+reject left=\(m.changes.count) containsAdded=\(m.editor.text.contains("Added outside.")) disk=\(readTextFile(file)?.text == m.editor.text)")
-                    // The author's own edit must not show up as a change to review.
-                    m.editor.insert("% own edit\n", at: 0)
+                // Another source file is touched without being changed: that is not an edit, and must not be announced.
+                let other = m.allFiles(withExtensions: ["tex"]).first { $0 != file.path }
+                if let other { try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: other) }
+                func later(_ seconds: Double, _ step: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: step) }
+                var merged = ""
+                var second = ""
+                later(4) {
+                    // Outside edits are taken without asking, and the cursor stays in its text.
+                    merged = m.editor.text
+                    let caret = m.editor.textView.selectedRange().location
+                    let caretKept = caret >= 5 && ((merged as NSString).substring(from: caret - 5)).hasPrefix("\\end{document}")
+                    debugLog("after outside edit: banner=\(m.banner?.text ?? "none") merged=\(merged.contains("Added outside.") && merged.contains("rewritten outside")) disk=\(disk() == merged) caret kept=\(caretKept)")
+                    debugLog("undo offers: \(undo?.undoMenuItemTitle ?? "-") open groups=\(undo?.groupingLevel ?? -1)")
+                    m.editor.insert("% typed after the merge\n", at: 0)
+                }
+                later(4.3) {
+                    // Typing before the merge, the merge, and typing after it are three undo steps.
+                    undo?.undo()
+                    debugLog("undo of later typing leaves the merge=\(m.editor.text == merged)")
+                    undo?.undo()
+                    debugLog("after undo: back to the author's text=\(m.editor.text == typed)")
+                }
+                later(6.8) {
+                    // The autosave writes the author's version, and that write is not taken for another outside edit.
+                    debugLog("after autosave: disk is the author's text=\(disk() == typed) banner=\(m.banner?.text ?? "none")")
+                    undo?.redo()
                     m.editor.saveNow()
-                    debugLog("after own edit left=\(m.changes.count)")
-                    m.acceptAllChanges()
-                    debugLog("after accept all left=\(m.changes.count) review strip: \(m.reviewReminder?.text ?? "none")")
+                    debugLog("after redo: merged=\(m.editor.text == merged) disk=\(disk() == merged)")
+                }
+                later(7.1) {
+                    // Unsaved keystrokes when the file changes: the one case that asks.
+                    m.editor.insert("% unsaved keystroke\n", at: 0)
+                    second = merged + "% second outside edit\n"
+                    try? second.write(to: file, atomically: true, encoding: .utf8)
+                    m.currentFileMayHaveChanged()
+                    debugLog("conflict asked=\(m.banner?.isConflict == true) buffer kept=\(m.editor.text.hasPrefix("% unsaved keystroke")) disk untouched=\(disk() == second)")
+                }
+                later(7.4) {
+                    m.resolveConflict(useDisk: true)
+                    debugLog("use disk version: buffer is disk=\(m.editor.text == second) banner=\(m.banner?.text ?? "none")")
+                }
+                later(7.7) {
+                    // Taking the disk version is undoable: the keystrokes come back.
+                    undo?.undo()
+                    debugLog("undo after use disk: keystrokes back=\(m.editor.text == "% unsaved keystroke\n" + merged)")
+                    undo?.redo()
+                    m.editor.saveNow()
+                    debugLog("settled: buffer is disk=\(disk() == m.editor.text) unsaved=\(m.editor.isDirty)")
+                    // A real edit to the other file is announced.
+                    if let other, let t = readTextFile(URL(fileURLWithPath: other))?.text {
+                        try? (t + "% edited outside\n").write(toFile: other, atomically: true, encoding: .utf8)
+                    }
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 9) {
+                    debugLog("after editing another file: banner=\(m.banner?.text ?? "none")")
                     m.addReviews(from: (try? String(contentsOfFile: reportFile, encoding: .utf8)) ?? "", replacing: true)
                     m.compile()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 14) {
@@ -280,7 +317,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             guard let raw, let tidy = CitationLookup.tidy(raw, taken: Set(m.bibEntries.map { $0.entry.key })),
                                   let target = m.targetBibFile() else { debugLog("citation failed \(error ?? "?")"); return }
                             debugLog("citation tidy \(tidy.replacingOccurrences(of: "\n", with: " ⏎ "))")
-                            debugLog("citation appended=\(m.appendBibEntry(tidy, to: target.url)) target=\(target.url.lastPathComponent) changesAfter=\(m.changes.count)")
+                            debugLog("citation appended=\(m.appendBibEntry(tidy, to: target.url)) target=\(target.url.lastPathComponent)")
                         }
                     }
                 }
@@ -492,11 +529,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Remove Auxiliary Files", #selector(ProjectWindowController.cleanAux(_:))),
         ])
         _ = add("Review", [
-            item("Show Outside Changes", #selector(ProjectWindowController.showChanges(_:)), "r", [.command, .shift]),
-            item("Highlight Changes in Editor", #selector(ProjectWindowController.toggleChangeTint(_:))),
-            item("Accept All Changes", #selector(ProjectWindowController.acceptAllChanges(_:))),
-            item("Reject All Changes…", #selector(ProjectWindowController.rejectAllChanges(_:))),
-            sep(),
             item("Run Submission Checks", #selector(ProjectWindowController.runChecks(_:)), "u", [.command, .shift]),
             sep(),
             item("Import Reviews…", #selector(ProjectWindowController.importReviews(_:))),

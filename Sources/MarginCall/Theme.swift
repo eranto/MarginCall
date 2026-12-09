@@ -34,10 +34,8 @@ enum Theme {
     static let nsCallout = dyn(rgb(0xFFF0BF), rgb(0x3D3418))
     static let nsTodo = dyn(rgb(0xFFD64A), rgb(0x86660A))
     static let nsFlash = dyn(rgb(0xD2EDF1), rgb(0x17424B))
-    // Changes awaiting review
-    static let nsAdded = dyn(rgb(0xDFF3E3), rgb(0x1B3A26))
+    // Green for a passed check and an answered review point
     static let nsAddedBar = dyn(rgb(0x2E9E5B), rgb(0x4CC27F))
-    static let nsRemoved = dyn(rgb(0xFBE3E3), rgb(0x452222))
 
     // Syntax colours
     static let nsCommand = dyn(rgb(0x3F4FB0), rgb(0x8F9CEB))
@@ -61,9 +59,7 @@ enum Theme {
     static let callout = Color(nsColor: nsCallout)
     static let red = Color(nsColor: nsRed)
     static let orange = Color(nsColor: nsOrange)
-    static let added = Color(nsColor: nsAdded)
     static let addedBar = Color(nsColor: nsAddedBar)
-    static let removed = Color(nsColor: nsRemoved)
 }
 
 /// Borderless button that shows a soft grey pill on hover.
