@@ -17,10 +17,10 @@ MarginCall: a native macOS LaTeX editor (file list, editor, live PDF) built as a
 - `MarginCall.app` in the repo root is build output, replaced on every build.
 - `MARGINCALL_UNIVERSAL=1 ./build.sh` builds arm64 and x86_64 in one binary (needs full Xcode); `MARGINCALL_VERSION=1.2.0` stamps the bundle's version. The script finds the binary with `swift build --show-bin-path`, because a universal build puts it elsewhere.
 - `install.sh` is what the README's one-line install runs (piped into bash, so it must not rely on `$0`, `BASH_SOURCE` or the current folder): it downloads `MarginCall.zip` from the latest GitHub release and checks its SHA-256 and signature, or builds from source when there is no release (`--source`, `--release` force one path; `MARGINCALL_APP_DIR` changes the destination). Test it with `MARGINCALL_APP_DIR` pointing at a scratch folder, never against `/Applications`.
-- `.github/workflows/ci.yml` builds a universal app on every push and pull request. `release.yml` runs when a `v*` tag is pushed: it builds, zips with `ditto`, and publishes `MarginCall.zip` plus `MarginCall.zip.sha256`. `install.sh` depends on those two asset names. Releases are ad hoc signed, not notarized (there is no Developer ID); the tag, minus its `v`, becomes the app version.
-- There is no test target and no linter. Verification is done with the self-test hooks below.
+- `.github/workflows/ci.yml` builds a universal app and runs `swift test` on every push and pull request. `release.yml` runs when a `v*` tag is pushed: it builds, zips with `ditto`, and publishes `MarginCall.zip` plus `MarginCall.zip.sha256`. `install.sh` depends on those two asset names. Releases are ad hoc signed, not notarized (there is no Developer ID); the tag, minus its `v`, becomes the app version.
+- `swift test --build-path ~/Library/Caches/MarginCall-build` runs the unit tests in `Tests/MarginCallTests` (Swift Testing, `@testable import MarginCall`; the empty XCTest summary it also prints is expected). They cover pure helpers only; `EscapeForNoteTests` also compiles each escaped PDF comment with `pdflatex` and skips that part when TeX is not installed (as on CI). Add a test there when fixing a bug in a pure helper. There is no linter. Behaviour that needs the running app is checked with the self-test hooks below.
 
-### Self-test hooks (the only automated checks)
+### Self-test hooks (checks that need the running app)
 
 Environment variables read in `AppDelegate.applicationDidFinishLaunching` (`main.swift`) drive the app without clicking; results go to the trace file. Run the binary directly so the environment reaches it:
 

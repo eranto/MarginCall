@@ -152,11 +152,12 @@ whenever the paper or an answer changes. Points are stored in `.margincall/revie
                        Checks.swift (submission checks),
                        Freshness.swift (is the PDF older than the source),
                        Referee.swift + ReviewText.swift + LineDiff.swift (reviewer responses)
+    Tests/MarginCallTests/ unit tests for the pure helpers (swift test)
     Resources/         Info.plist, AppIcon.icns
     scripts/           make-icon.swift
     build.sh           builds MarginCall.app (intermediate products go to ~/Library/Caches/MarginCall-build)
     install.sh         installs from GitHub: the latest release, or a build from source
-    .github/workflows/ ci.yml builds every push; release.yml publishes MarginCall.zip when a v* tag is pushed
+    .github/workflows/ ci.yml builds and tests every push; release.yml publishes MarginCall.zip when a v* tag is pushed
 
 ## License
 
