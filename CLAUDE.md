@@ -55,7 +55,7 @@ One window per project: `AppDelegate` holds `ProjectWindowController`s, each own
 | `References.swift` | Expand Reference drawer (click or right-click a citation in the source or the PDF; `SyncPDFView.mouseDown` and `LaTeXTextView.mouseDown` intercept the click); keys resolve against `.bib` files, then `\bibitem` lists in `.tex` files and the main file's `.bbl` | `PDFReference`, `BibTeX.swift` |
 | `Checks.swift` | submission checks | `PDFChecks`, `SourceChecks` |
 | `Referee.swift` | reviewer points, response letter | `ReviewText.swift`, `LineDiff.swift` |
-| `Notes.swift`, `Comments.swift` | todo notes list, PDF comments → `\todo`, Delete Note from the PDF's menu (`SyncPDFView.noteProbes` reads the text, `notes(shownIn:)` matches it to source notes) | `NoteScanner`, `NoteStyle`, `PDFNotes` |
+| `Notes.swift`, `Comments.swift` | todo notes list, PDF comments → `\todo`, Delete Note from the PDF's menu (`SyncPDFView.noteProbes` reads the text, `notes(shownIn:)` matches it to source notes) | `NoteScanner`, `NoteStyle`, `PDFNotes`, `NoteEscaping` (tokenizes a typed comment by LaTeX's category codes and escapes what would not compile) |
 
 Because Swift extensions cannot add stored properties, each feature's state is declared in the `ProjectModel` class body in `Model.swift`, grouped under a comment naming the feature file. New project-scoped state must also be cleared in `resetProjectState()`.
 

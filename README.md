@@ -148,6 +148,7 @@ whenever the paper or an answer changes. Points are stored in `.margincall/revie
                        References.swift (reference drawer, reading citations out of the PDF),
                        Notes.swift (notes list, deleting notes from the list or the PDF),
                        Comments.swift (PDF comments written into the source),
+                       NoteEscaping.swift (makes a typed comment safe inside \todo{…}),
                        ClaudeSessions.swift (earlier Claude Code sessions of the folder),
                        Checks.swift (submission checks),
                        Freshness.swift (is the PDF older than the source),

@@ -4,15 +4,31 @@ import Testing
 
 /// A comment typed on the PDF becomes the argument of \todo{…}. Whatever the author types, the result must compile.
 @Suite struct EscapeForNoteTests {
-    /// Comments as typed, and what escapeForNote should make of them.
+    /// Comments as typed, and what escapeForNote should make of them. The first four broke the build before
+    /// escapeForNote handled $, ^ and a trailing backslash.
     static let cases: [(raw: String, escaped: String)] = [
+        ("costs $5 per file_name", #"costs \$5 per file\_name"#),
+        ("x^2 grows too fast", #"x\textasciicircum{}2 grows too fast"#),
+        ("the path ends with \\", #"the path ends with \textbackslash{}"#),
+        ("one $ then $x^2$", #"one \$ then $x^2$"#),
         ("see $$x^2$$", "see $$x^2$$"),
+        ("costs $5 for café, $10 total", #"costs \$5 for café, \$10 total"#),
+        ("$x^2$ costs $5", #"$x^2$ costs \$5"#),
+        ("price $5 and $x_1$", #"price \$5 and $x_1$"#),
         ("50% & #1", ##"50\% \& \#1"##),
         ("between $a_1$ and $b^2$", "between $a_1$ and $b^2$"),
         ("already \\% escaped", #"already \% escaped"#),
         ("two\nlines", "two lines"),
+        ("{unbalanced", #"\{unbalanced"#),
+        ("a } b {c}", #"a \} b {c}"#),
+        ("50% {off", #"50\% \{off"#),
+        ("{$x}$", #"{\$x}\$"#),
+        (#"\(x^2\) grows"#, #"\(x^2\) grows"#),
+        (#"see \[x_1\]"#, #"see \[x_1\]"#),
+        (#"\textbf{bold} and $\{a\}$"#, #"\textbf{bold} and $\{a\}$"#),
         ("$x$$y$", "$x$$y$"),
         (#"$\alpha$ is fine"#, #"$\alpha$ is fine"#),
+        ("$$x^2 never closes", #"\$\$x\textasciicircum{}2 never closes"#),
         ("see \\cite{knuth84} here", #"see \cite{knuth84} here"#),
     ]
 
