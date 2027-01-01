@@ -148,15 +148,17 @@ whenever the paper or an answer changes. Points are stored in `.margincall/revie
                        References.swift (reference drawer, reading citations out of the PDF),
                        Notes.swift (notes list, deleting notes from the list or the PDF),
                        Comments.swift (PDF comments written into the source),
+                       NoteEscaping.swift (makes a typed comment safe inside \todo{…}),
                        ClaudeSessions.swift (earlier Claude Code sessions of the folder),
                        Checks.swift (submission checks),
                        Freshness.swift (is the PDF older than the source),
                        Referee.swift + ReviewText.swift + LineDiff.swift (reviewer responses)
+    Tests/MarginCallTests/ unit tests for the pure helpers (swift test)
     Resources/         Info.plist, AppIcon.icns
     scripts/           make-icon.swift
     build.sh           builds MarginCall.app (intermediate products go to ~/Library/Caches/MarginCall-build)
     install.sh         installs from GitHub: the latest release, or a build from source
-    .github/workflows/ ci.yml builds every push; release.yml publishes MarginCall.zip when a v* tag is pushed
+    .github/workflows/ ci.yml builds and tests every push; release.yml publishes MarginCall.zip when a v* tag is pushed
 
 ## License
 

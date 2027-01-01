@@ -220,24 +220,8 @@ extension ProjectModel {
         }
     }
 
-    /// Keeps a typed comment from breaking the build: a bare % would swallow the closing brace.
-    static func escapeForNote(_ raw: String) -> String {
-        var s = raw.split(whereSeparator: \.isNewline).joined(separator: " ")
-        let hasMath = s.contains("$")
-        var out = ""
-        var prev: Character = " "
-        for c in s {
-            let special = c == "%" || c == "#" || c == "&" || (c == "_" && !hasMath)
-            if special && prev != "\\" { out.append("\\") }
-            out.append(c)
-            prev = c
-        }
-        s = out
-        if s.filter({ $0 == "{" }).count != s.filter({ $0 == "}" }).count {
-            s = s.replacingOccurrences(of: "{", with: "(").replacingOccurrences(of: "}", with: ")")
-        }
-        return s
-    }
+    /// Keeps a typed comment from breaking the build when it becomes the argument of \todo{…} (see NoteEscaping).
+    static func escapeForNote(_ raw: String) -> String { NoteEscaping.escape(raw) }
 
     /// Character offset for the note. With a quote, right after the quoted words nearest the SyncTeX line;
     /// otherwise the end of that line. Inline notes go after the end of the paragraph instead.
